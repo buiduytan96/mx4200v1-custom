@@ -36,3 +36,6 @@ git-src
 .ccache
 .sccache
 .vscode*
+/dist
+/build.log
+__pycache__/

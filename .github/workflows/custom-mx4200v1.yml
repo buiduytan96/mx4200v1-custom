@@ -1,0 +1,44 @@
+name: MX4200v1 custom build (manual)
+
+# Manual-only, no secrets, no release, no publish. Builds one sysupgrade from
+# pinned inputs and uploads it with checksums and verification logs as an
+# Actions artifact. Nothing here flashes or touches a router.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mx4200v1-custom-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build linksys_mx4200v1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install isolated runner build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y \
+            bzip2 g++ gawk gcc git glibc-source libncurses-dev make rsync wget
+
+      - name: Build and verify
+        run: bash scripts/mx4200v1-custom/build.sh
+
+      - name: Upload image, checksums and metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: mx4200v1-custom-sysupgrade
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

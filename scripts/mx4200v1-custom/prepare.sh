@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Prepare a clean OpenWrt tree for the MX4200v1 custom image:
+# pinned feeds, seed config + defconfig + symbol verification, rootfs overlay.
+# No root, no host package installs, no secrets.
+set -euo pipefail
+ROOT=$(cd "$(dirname -- "$0")/../.." && pwd)
+cd "$ROOT"
+export TZ=UTC LC_ALL=C
+
+BASE_COMMIT=eae922e512a38f052f4a1cacdefc2f812c72fc4f
+SEED=configs/mx4200v1-custom.config
+OVERLAY=custom-rootfs
+VERIFY="$ROOT/scripts/mx4200v1-custom/verify-config.sh"
+
+gawk --version 2>/dev/null | grep GNU >/dev/null || { echo "GNU awk (gawk) is required" >&2; exit 1; }
+wget --version 2>/dev/null | grep GNU >/dev/null || { echo "GNU wget is required" >&2; exit 1; }
+git merge-base --is-ancestor "$BASE_COMMIT" HEAD || {
+	echo "HEAD does not descend from pinned upstream base $BASE_COMMIT" >&2
+	exit 1
+}
+
+cp feeds.conf.default feeds.conf
+./scripts/feeds update -a
+
+# Every feed must be pinned by ^commit and checked out at exactly that commit.
+while read -r kind name url; do
+	[[ "$kind" == "src-git" ]] || continue
+	pin="${url#*^}"
+	if [[ "$pin" == "$url" || ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
+		echo "feed $name is not pinned to a 40-hex commit: $url" >&2
+		exit 1
+	fi
+	got=$(git -C "feeds/$name" rev-parse HEAD)
+	if [[ "$got" != "$pin" ]]; then
+		echo "feed $name drift: HEAD $got != pinned $pin" >&2
+		exit 1
+	fi
+done < <(grep -E '^src-git[[:space:]]' feeds.conf.default)
+
+./scripts/feeds install -a
+
+cp "$SEED" .config
+make defconfig
+bash "$VERIFY" "$SEED" .config
+
+rm -rf files
+mkdir -p files
+cp -a "$OVERLAY/." files/
+chmod 0755 files/etc/uci-defaults/99-mx4200v1-custom
+echo "prepare OK: pinned feeds, verified config, overlay copied to files/"
