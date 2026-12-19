@@ -1,0 +1,194 @@
+# MX4200v1 DEBUG logs (nhánh `mx4200v1-custom-debug`)
+
+Tài liệu này chỉ áp dụng cho **bản DEBUG** dựng từ nhánh `mx4200v1-custom-debug` (tách từ HEAD `e030101f21`, trên nền code commit `69df23a30b` / ảnh thường đã lưu bảng riêng). Bản debug có nhãn/filename riêng `OpenWrt-MX4200v1-Debug` / `openwrt-mx4200v1-debug-...`; nhánh production `mx4200v1-custom` và ảnh custom `69df23a30b` + bằng chứng cũ không bị thay đổi. Không flash, không chạm router, không thay đổi mạng.
+
+## 1. Nguyên tắc chung
+
+- Prefix nhất quán **`MX4DBG`**. Log người dùng: `MX4DBG t=<uptime_seconds> evt=<CODE> key=value...`. Kernel driver dùng `pr_info`/`pr_info_ratelimited` với `MX4DBG evt=<CODE> ...`; timestamp uptime do printk/dmesg cung cấp `[  12.345]`.
+- Đích ghi:
+  - Người dùng: `mx4dbg` ghi vào syslog RAM qua `logger -t MX4DBG` khi `/dev/log` tồn tại; nếu chưa có/không ghi được thì ghi `/dev/kmsg` (early boot, xem bằng `dmesg`). Không ghi file log xuống flash; chỉ marker UCI/protection có sẵn của ảnh mới được ghi như hành vi thường.
+  - Upgrade trong ramfs: `mx4dbg_upg` ghi `logger` + `/dev/kmsg` + `/dev/console` (nếu ghi được) cho các mốc `UPG_*`; console ramfs thấy được trên serial/console.
+- Log syslog RAM bị giới hạn bởi ring buffer `logd` (RAM) và có thể mất khi reboot; kmsg bị giới hạn bởi kernel ring buffer. Mỗi dòng người dùng bị cắt còn tối đa **480 ký tự**; chỉ có số sự kiện hữu hạn, không polling vô hạn. Sau boot có đúng 3 ảnh chụp tại 15 s / 60 s / 180 s rồi tiến trình con kết thúc.
+- Mọi lỗi logger/helper đều bị nuốt (`|| true`, helper luôn `return 0`); không ảnh hưởng exit status, boot, upgrade/rollback. Không có dependency bắt buộc: thiếu `/lib/mx4dbg.sh` thì script no-op.
+- Không log mật khẩu/hash, khóa, cookie, token, SSID, IP, MAC, serial, VID/PID, tên thiết bị USB, full env/cmdline, cấu hình thô hay nội dung gói/URB. Không log per-packet/per-URB/per-IRQ; sự kiện lặp dùng `pr_info_ratelimited`. Không thêm timer tần số cao, không đọc/ghi thanh ghi ngoài luồng, không sửa timing/clock/voltage/buffer/thuật toán/return code.
+
+## 2. Log người dùng và mốc boot
+
+Helper: `custom-rootfs/lib/mx4dbg.sh` — `mx4dbg()` (dòng ~12) và `mx4dbg_console()` (~33), biến overrides chỉ dùng cho test offline (`MX4DBG_PROC/SYS/DEV_*`).
+
+| File: hàm/dòng | Mã sự kiện | Mục đích / nội dung | Thời điểm |
+|---|---|---|---|
+| `custom-rootfs/etc/uci-defaults/99-mx4200v1-custom:10,14,19,23,26,34-58,64,68,71` | `UCI_SKIP`, `UCI_START`, `UCI_HTTPS`, `UCI_SQM`, `UCI_DONE`, `UCI_FAIL` | UCI defaults: marker cũ, bật redirect HTTPS, đổi queue `sqm.eth1` stock sang `ppe_cake.qos` (hoặc giữ queue user), lỗi từng stage, hoàn tất marker. Không log raw config. | Boot lần đầu (hoặc retry nếu commit lỗi) |
+| `custom-rootfs/etc/rc.local:3` | hook `mx4dbg-snapshot boot` | Chạy một lần cuối init; lỗi bị bỏ qua; không sửa hành vi stock khác. | Cuối init |
+| `custom-rootfs/usr/sbin/mx4dbg-snapshot:176` | `BOOT phase=init` | Đánh dấu boot snapshot đã chạy (one-shot qua `/tmp/.mx4dbg_boot_done`). | Cuối init |
+| `mx4dbg-snapshot:log_identity:31` | `IDENT` | `model`, `release`, `revision` (không dump file release). | Cuối init |
+| `mx4dbg-snapshot:log_bootpart:43` | `BOOTPART slot=1|2|unknown` | `fw_printenv -n boot_part`, chỉ log khi đúng 1/2; không log full env. | Cuối init |
+| `mx4dbg-snapshot:log_ubi_overlay:53` | `UBI_OVERLAY` | Số UBI volume, `overlay` mount yes/no, số MTD. | Cuối init |
+| `mx4dbg-snapshot:log_pstore:61` | `PSTORE` | Số entry `/sys/fs/pstore`, `ramoops` module hiện diện; không đọc nội dung pstore. | Cuối init |
+| `mx4dbg-snapshot:log_wifi:80` | `WIFI` | `nss_mod`, `marker`, số NSS debugfs dir, `ath11k_mod`, số `ieee80211` phy, số remoteproc và đang running. Không SSID/MAC. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_usb:91` | `USB` | Module dwc3/xhci/usb-storage/uas hiện diện, số USB device, số PHY. Không tên/serial/VID/PID/địa chỉ. | Cuối init |
+| `mx4dbg-snapshot:log_wan_svc:108` | `WAN state=up|down|other|not_up|unknown` | Trạng thái `operstate` của WAN hoặc boolean `ietf`; không IP/MAC. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_wan_svc:112` | `EDMA_PPE` | `firewall.@defaults[0].flow_offloading_hw` / `flow_offloading`. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_wan_svc:119` | `SVC` | `sqm.enabled/script/qdisc`, `pbr.enabled`, `adblock-fast.enabled` (boolean/tên script). | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_drivers:143` | `DRV` | `cpufreq` kHz, số thermal zone + max mC, watchdog count/state, số I2C device/LED/gpiochip/hci. Không đọc thanh ghi, chỉ sysfs. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_res:167` | `RES phase=post15|post60|post180` | RAM (`MemTotal/MemAvailable/SwapTotal/SwapFree`), loadavg 1/5/15, CPU busy % mẫu 1 s trong tiến trình nền, `zram0/disksize`. | 15 s, 60 s, 180 s sau boot (hữu hạn, sau đó thoát) |
+
+Lịch post-boot: `mx4dbg-snapshot boot` spawn nền: `sleep 15 -> post15; sleep 45 -> post60; sleep 120 -> post180` (có thể override `MX4DBG_SLEEP1/2/3` chỉ khi test offline); đúng 3 lần `RES`, không vòng lặp vô hạn.
+
+## 3. WiFi/ath11k/NSS init (userspace)
+
+`package/kernel/nss-wifi-drv/files/nss-wifi.init` (source được `cmp` với rootfs):
+
+| Dòng/hàm | Mã | Ý nghĩa |
+|---|---|---|
+| :45 | `WIFI_OFFLOAD offload=0 action=host` | UCI tắt offload |
+| :51,61 | `WIFI_SKIP` | Có marker cũ hoặc DT không khớp |
+| :71,77,83 | `WIFI_FALLBACK` | Không tạo/không kiểm tra/sync được marker bảo vệ |
+| :89 | `WIFI_MARKER marker=1` | Marker bảo vệ đã tạo/sync trước khi load module |
+| :92,94 | `WIFI_MOD` | Kết quả `modprobe nss-wifi-drv` |
+| :101,123 | `WIFI_FALLBACK` | Không có NSS core / ath11k không có parameter offload |
+| :161 | `WIFI_TIMEOUT radios=... qcn=... attempts=... marker=1 action=skip_boot` | Hết 60 lần chờ radio: không boot core, giữ marker |
+| :165 | `WIFI_READY radios=... qcn=... attempts=...` | Radio sẵn sàng |
+| :169 | `WIFI_SKIP reason=marker_missing_before_boot action=skip_boot` | Marker mất trước khi boot core |
+| :175,180,184,189 | `WIFI_CORE result=not_booted|boot_requested|not_stayed_up|up` | Kết quả ghi `boot` và kiểm tra core |
+| :198 | `WIFI_CLEAR marker=0 survived=1` | Sau 120 s sống sót mới xóa marker |
+
+## 4. Nâng cấp Linksys (ramfs/sysupgrade)
+
+`target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh` (`mx4dbg_upg` dòng 113; trong rootfs `/lib/upgrade/platform.sh`):
+
+| Dòng | Mã | Ý nghĩa / console |
+|---|---|---|
+| :139,146,153,188,196 | `UPG_FAIL stage=boot_part_read|boot_part_invalid|mktemp|env_list_write|fw_setenv` | Lỗi trước khi ghi env/flash; có console/kmsg/logger |
+| :170 | `UPG_PRE slot=1|2 use_curr=0|1 target_ubipart=... target_kernpart=...` | Trước khi đổi slot/ghi env; chỉ log tên biến đã kiểm, không dump env |
+| :201,203 | `UPG_ENV result=updated|unchanged ...` | Sau `fw_setenv` hoặc khi không cần đổi env |
+| :294,308 | `UPG_FAIL stage=pre_upgrade part=squashfs|ubifs` | Caller dừng trước `remove_oem_ubi_volume`/`nand_do_upgrade`; có console |
+| :297,311 | `UPG_NAND part=squashfs|ubifs action=handoff` | Thông báo console/kmsg ngay trước khi bàn giao NAND |
+| :300,314 | `UPG_FAIL stage=nand_do_upgrade part=...` | `nand_do_upgrade` trả lỗi |
+
+**Giới hạn quan trọng**: các log `UPG_*` chỉ chạy khi script sysupgrade của ảnh debug/custom đang chạy trên router. Lần flash đầu từ firmware official dùng script của firmware official — ảnh debug không thể log được bước flash từ official; log chỉ bắt đầu từ lần nâng cấp tiếp theo sau khi ảnh custom đã chạy.
+
+## 5. Driver kernel thêm trực tiếp qua patch (lưu trong fork, tái lập sau clean)
+
+Các patch nằm trong fork, được OpenWrt áp lại khi prepare kernel/mac80211; không sửa cây kernel ngoài patch:
+
+- `target/linux/qualcommax/patches-7.3/0990-mx4dbg-usb-core-xhci-dwc3-storage-phy.patch`
+- `target/linux/qualcommax/patches-7.3/0991-mx4dbg-soc-mtd-wcss-clocks-thermal-storage.patch`
+- `package/kernel/mac80211/patches/ath11k/999-mx4dbg-ath11k-lifecycle.patch`
+- NSS WiFi source trực tiếp trong fork: `package/kernel/nss-wifi-drv/src/{nss_core.c,nss_wifili.c,nss_meminfo.c,nss_ring.c}` (Makefile copy `./src/*`, nên là nguồn chuẩn sau clean).
+- Ethernet driver trong fork: `target/linux/qualcommax/files/drivers/net/ethernet/qualcomm/{qca_edma.c,qca_ppe_main.c,qca_ppe_flow_offload.c}`.
+
+### 5.1 Bảng theo nhóm phần cứng MX4200v1 (từ DT thực, .config và module rootfs)
+
+| Nhóm / node DT | Driver/file: hàm | Phương pháp / mã log | Ghi chú |
+|---|---|---|---|
+| Boot/overlay/UBI | `mx4dbg-snapshot`, `uci-defaults`, kernel UBI/MTD log sẵn có | Trực tiếp userspace + sysfs: `BOOT`, `IDENT`, `BOOTPART`, `UBI_OVERLAY`, `UCI_*`; log UBI/MTD sẵn có | Không ghi NAND |
+| pstore/ramoops | DTS patch `0930-arm64-dts-qcom-ipq8074-add-ramoops.patch`, module `ramoops.ko`/`pstore.ko` | Sysfs presence/count: `PSTORE entries=... ramoops=yes/no` | Không đọc nội dung pstore |
+| CPUfreq/CPR4 | `drivers/cpufreq/qcom-cpufreq-nvmem.c:qcom_cpufreq_probe`; `drivers/pmdomain/qcom/cpr4.c:cpr_probe` | Patch trực tiếp: `CPUFREQ_PROBE result=ok|fail`, `CPR4_PROBE result=ok|fail`; sysfs `DRV cpufreq_khz` | Không đổi xung/áp |
+| Thermal (tsens) | `drivers/thermal/qcom/tsens.c:tsens_probe`; thermal-zones DTS | Patch trực tiếp: `TSENS_PROBE result=ok|fail sensors=...`; sysfs `DRV thermal_zones thermal_max_mC` | Không đọc thanh ghi trực tiếp |
+| Watchdog | `watchdog@b017000`, `drivers/watchdog/qcom-wdt.c:qcom_wdt_probe` | Patch trực tiếp: `WDT_PROBE result=ok|fail`; sysfs `DRV wdt_count wdt_state` | Không pet/không đổi timeout |
+| NAND/QPIC/ECC/UBI | `qpic_nand`/`qpic_bam`, `drivers/mtd/nand/raw/qcom_nandc.c:qcom_nandc_probe`; UBI/MTD core | Patch trực tiếp probe: `NAND_PROBE result=ok|fail rc=...`; log kernel sẵn có của NAND/ECC/UBI + `UBI_OVERLAY` | Chỉ log init/error; không đọc/ghi NAND ngoài luồng |
+| Ethernet PPE/DSA | `switch: ppe@3a000000`, `edma: edma@3ab00000`, `qca8075` PHY, `uniphy0` | Trực tiếp trong `qca_edma.c`/`qca_ppe_main.c`/`qca_ppe_flow_offload.c` (bảng dưới); log sẵn có của DSA/qca807x/uniphy; snapshot `WAN`, `EDMA_PPE`, `PPE_LINK` | Không sửa đường packet/queue logic |
+| USB3 host + PHY | `usb@8a00000` (`qcom,snps-dwc3`), `qusb_phy_0`, `ssphy_0`; module `dwc3-qcom/dwc3/xhci-plat-hcd/xhci-hcd/phy-qcom-qmp-usb/phy-qcom-qusb2` | Patch trực tiếp probe/link/speed/storage (bảng dưới) | Chỉ log init/lỗi/link/speed; không URB/packet; không tên/serial/VID/PID/address |
+| USB storage | Class driver `usb-storage` / `uas` (`drivers/usb/storage/{usb.c,uas.c}`) | Patch trực tiếp: `USB_STORAGE driver=usb-storage|uas result=probe|ok|fail|unbind` | Nhận diện driver nào bind; không tên/VID/PID/serial |
+| WiFi ath11k AHB | `wifi@c0000000`, module `ath11k.ko`/`ath11k_ahb.ko`, mac80211 backports 7.2 | Patch package: `ATH11K_CORE_INIT`, `ATH11K_AHB_PROBE`, `ATH11K_FW_START`, `ATH11K_FW_READY`; log sẵn có của NSS/mac80211 | Đúng source đang build (backports) |
+| WCSS remoteproc | `drivers/remoteproc/qcom_q6v5_wcss_sec.c` | Patch trực tiếp: `WCSS_PROBE`, `WCSS_LOAD`, `WCSS_START`, `WCSS_STOP` result/rc | Không reset/ép timing |
+| NSS WiFi core/radio | `package/kernel/nss-wifi-drv/src` | Trực tiếp trong driver (bảng dưới); debugfs counters sẵn có | Không per-packet/IRQ; lỗi dùng ratelimited |
+| SQM/PBR/adblock-fast | UCI + init scripts; snapshot | Snapshot `SVC sqm=... pbr=... adblock=...`; log init sẵn có | Mặc định tắt giữ nguyên |
+| zram | module `zram.ko`, `/etc/init.d/zram` | Patch trực tiếp: `ZRAM_ADD result=ok|fail id=...`; sysfs `RES ... zram_bytes=... swap_*` | Không đổi thuật toán/nén |
+| GPIO/I2C/LED | `tlmm` keys, `blsp1_i2c2` + `pca9633` LEDs, module `i2c-qup`/`leds-pca963x` | Patch trực tiếp probe: `I2C_QUP_PROBE`, `LED_PCA963X_PROBE`; log kernel sẵn có + sysfs `DRV i2c_devs leds gpiochips` | Không đọc/ghi thanh ghi ngoài driver sẵn có |
+| Bluetooth | DTS chỉ có `blsp1_uart3` EFR32MG21 IoT; không có node Bluetooth HCI trong DT MX4200v1; package `kmod-hci-uart` có mặt | Sysfs snapshot `DRV hci=N`; không thêm direct driver patch | Không có radio Bluetooth để test; ghi rõ "chưa hỗ trợ trực tiếp" |
+
+### 5.2 USB (patch `0990`)
+
+| File: hàm | Mã | Ý nghĩa |
+|---|---|---|
+| `drivers/usb/dwc3/dwc3-qcom.c:dwc3_qcom_probe` | `USB_GLUE_PROBE result=ok|fail mode=host|other` | Probe glue DWC3-QCOM |
+| `drivers/usb/dwc3/core.c:dwc3_probe` | `USB_DWC3_PROBE result=ok|fail` | Probe core DWC3 |
+| `drivers/usb/dwc3/host.c:dwc3_host_init` | `USB_DWC3_HOST result=ok|fail` | Đăng ký host platform xHCI |
+| `drivers/usb/host/xhci-plat.c:xhci_plat_probe` | `USB_XHCI_PROBE result=ok|fail rc=` | Probe xHCI platform |
+| `drivers/usb/host/xhci-hub.c:xhci_set_link_state`, `xhci_hub_control` | `USB_XHCI_LINK_STATE state=`, `USB_XHCI_PORT_RESET req=1` (ratelimited) | Link state/reset request, không log port address |
+| `drivers/usb/core/hub.c:hub_port_init` | `USB_SPEED speed=<string> mbps=480|5000|...`, `USB_PORT_RETRY attempt=`, `USB_PORT_FAIL rc=` (ratelimited) | Tốc độ **link negotiated** (High-Speed 480, SuperSpeed 5000, ...), retry/fallback/lỗi enum. Đây không phải tốc độ thực đo |
+| `drivers/usb/storage/uas.c:uas_probe/uas_disconnect` | `USB_STORAGE driver=uas result=ok|fail|unbind` | UAS bind/unbind, kèm speed link |
+| `drivers/usb/storage/usb.c:usb_stor_probe1/2` | `USB_STORAGE driver=usb-storage result=probe|ok|fail` | usb-storage bind/lỗi |
+| `drivers/phy/qualcomm/phy-qcom-qmp-usb.c:qmp_usb_probe` | `USB_PHY_QMP result=ok|fail` | Probe PHY QMP USB (SSPHY) |
+| `drivers/phy/qualcomm/phy-qcom-qusb2.c:qusb2_phy_probe` | `USB_PHY_QUSB2 result=ok|fail` | Probe PHY QUSB2 (HS PHY) |
+
+Không log tên thiết bị, serial, VID/PID, địa chỉ; không log per-URB/IRQ/packet.
+
+### 5.3 NSS WiFi / PPE / EDMA
+
+| File: hàm | Mã | Ý nghĩa |
+|---|---|---|
+| `nss_core.c:nss_probe`, `nss_module_init` (log sẵn có) | `NSS_PROBE start|result=ok` | Probe platform NSS |
+| `nss_core.c:nss_core_boot` | `NSS_BOOT start|result=ok|result=fail rc=...`, `NSS_BOOT_TIMEOUT timeout_ms=...` | Boot firmware core, timeout/lỗi |
+| `nss_core.c:nss_core_boot`, `nss_edma_settle` | `NSS_EDMA_CLAIM`, `NSS_EDMA_RESET`, `NSS_REMAP ring=0 rc=`, `NSS_PPE_RESTORE rc=`, `NSS_PPE_STEERING enabled=1 rc=` | Kết quả claim/remap queue CPU→ring 0, khôi phục bảng PPE, steering flow |
+| `nss_core.c:nss_pool_configure`, `nss_wifi_pool_set`, `nss_pbuf_pool_add` | `NSS_POOL pool/low/high rc=`, `NSS_WIFI_POOL payloads rc=`, `NSS_PBUF pages/bytes rc=`; fail ratelimited | Cấp pool/watermark/pbuf |
+| `nss_core.c:nss_core_fault/restart/halt`; `nss_wifili.c:nss_wifili_reset` | `NSS_FAULT`, `NSS_FAULT_LIMIT`, `NSS_HALT`, `NSS_WIFI_RESET started/reset` | Fault/reset/halt/fallback |
+| `nss_meminfo.c:nss_meminfo_init` | `NSS_MEMINFO result=ok|fail rc=` | Khởi tạo meminfo/ring map |
+| `nss_ring.c:nss_rings_start`, `nss_refill` | `NSS_RINGS result=ok|fail`, `NSS_REFILL_FAIL reason=alloc_skb|lent_take` (ratelimited) | Khởi tạo ring; thiếu buffer/lent table (descriptor exhaustion) |
+| `nss_wifili.c:nss_wifi_soc_register/pdev_register/reset/vdev_register`, `nss_wifili_soc_start` | `NSS_WIFI_SOC_REG`, `NSS_WIFI_PDEV_REG`, `NSS_WIFI_RESET`, `NSS_VDEV_REG`, `NSS_WIFI_SOC_START/INIT/FAIL`, `NSS_WIFI_RADIO_NODE/INIT`, `NSS_WIFI_START` | Đăng ký radio/vdev, init/start firmware Wi-Fi, lỗi từng bước; không log MAC/SSID |
+| `qca_edma.c:edma_probe/edma_reset/edma_qid2rid_fw_set/qca_edma_cpu_queues_to_ring/host/fw_claim/release` | `EDMA_PROBE`, `EDMA_RESET`, `EDMA_REMAP fw_ring=`, `EDMA_CPU_RING`, `EDMA_CPU_HOST`, `EDMA_FW_CLAIM`, `EDMA_FW_RELEASE` | Probe/reset/remap queue/claim firmware; `EDMA_RX_FILL_FAIL` ratelimited |
+| `qca_ppe_main.c:qca_ppe_probe/setup/mac_link_up/down/fw_booted/fw_ports_set/fw_carrier_set` | `PPE_PROBE`, `PPE_SETUP`, `PPE_LINK result=up speed/duplex|down`, `PPE_RESTORE`, `PPE_PORTS`, `PPE_STEERING enabled=0|1` | Probe, link, khôi phục bảng PPE/steering |
+| `qca_ppe_flow_offload.c:ppe_flow_drop_fw` | `PPE_FLOW_PURGE` | Purge flow khi firmware start/stop/steer |
+
+**Đọc/tách wired vs WiFi (chỉ đọc, sau khi flash test)**:
+- Debugfs của NSS (tên thư mục khác theo `dev_name` platform, tìm bằng `ls -d /sys/kernel/debug/*.nss`): `cat <dir>/rx`, `cat <dir>/wifili_rx`, `cat <dir>/wifili_tx`, `cat <dir>/wifili_start`, `cat <dir>/fw_ports`, `cat <dir>/flows`, `cat <dir>/redir`, `cat <dir>/mesh`. Đây là counter/debug sẵn có của driver: `tx rcvd/enqueue/fail/hw_ring_full/desc_fail/dropped`, `rx replenished hw_desc_unavailable/pool no_pb/alloc/alloc_fail`. Không tự đọc/ghi thanh ghi; chỉ `cat` file debugfs.
+- Wired: `EDMA_*`, `PPE_*`, `NSS_REMAP`, `NSS_PPE_*`, `WAN`, `EDMA_PPE`, `PPE_LINK`, `PPE_FLOW_PURGE`.
+- WiFi: `WIFI_*`, `WIFI_TIMEOUT/READY/CORE`, `ATH11K_*`, `WCSS_*`, `NSS_WIFI_*`, `NSS_VDEV_REG`, `NSS_POOL`/`NSS_WIFI_POOL`/`NSS_PBUF`, debugfs `wifili_rx/wifili_tx`.
+- Không dump nội dung gói/flow; chỉ đọc counter/debug file sẵn có tại thời điểm cần.
+
+## 6. Đọc, lọc và lưu log ra máy ngoài
+
+Trên router (chỉ đọc, không ghi flash):
+```sh
+logread | grep 'MX4DBG'                 # syslog RAM
+dmesg | grep 'MX4DBG'                   # kmsg/early boot + driver printk (có timestamp uptime)
+logread | grep -E 'evt=(WIFI|USB|NSS|EDMA|PPE|ATH11K|WCSS|UPG)'
+dmesg | grep -E 'evt=(USB|NSS|EDMA|PPE|NAND|WCSS|ATH11K|CPUFREQ|CPR4|WDT|TSENS|ZRAM|I2C|LED)'
+```
+
+Lưu ra máy ngoài (ví dụ máy quản trị, file chỉ trên máy ngoài):
+```sh
+ssh root@192.168.1.1 'logread | grep MX4DBG' > mx4200-debug-syslog.txt
+ssh root@192.168.1.1 'dmesg | grep MX4DBG'   > mx4200-debug-dmesg.txt
+```
+Không đưa mật khẩu/khóa vào lệnh; không bật remote syslog (không đổi cấu hình mạng/flash). Trong ramfs/sysupgrade, log `UPG_*` ra console/kmsg; nếu cần lưu, chụp serial console hoặc đọc `logread`/`dmesg` trước khi reboot (RAM). Log mất khi reboot; pstore/ramoops chỉ được kiểm tra hiện diện, không được dùng để lưu log MX4DBG.
+
+## 7. Hướng dẫn đo USB đọc không phá dữ liệu (chỉ sau khi tự flash, không thực hiện bởi agent)
+
+Không ghi thiết bị USB, không format, không mount ghi. Dùng ổ USB3 có dữ liệu test hoặc ổ trống đã được phép; chỉ đọc:
+```sh
+lsblk -o NAME,SIZE,TRAN,MODEL        # MODEL chỉ xem tại chỗ, không dán vào log MX4DBG
+blockdev --getsize64 /dev/sdX
+dd if=/dev/sdX of=/dev/null bs=1M count=1024 iflag=direct status=progress
+```
+- `USB_SPEED speed=super-speed mbps=5000` / `speed=high-speed mbps=480` chỉ là tốc độ **link negotiated**; không suy tốc độ thực từ link. `dd` đo throughput đọc thực tế (không ghi). So sánh với kỳ vọng USB3 SuperSpeed; nếu log chỉ High-Speed 480 hoặc có `USB_PORT_RETRY/FAIL`, kiểm tra cáp/port/nguồn/PHY. `USB_STORAGE driver=uas` vs `usb-storage` cho biết driver bind.
+- Không log serial/VID/PID/tên thiết bị; không ghi bằng `dd of=/dev/sdX`.
+
+## 8. Giới hạn và cách tắt/gỡ sạch về bản thường
+
+- Log chỉ có trong nhánh debug; nhánh `mx4200v1-custom` giữ nguyên (không debug file, không patch, nhãn Custom, ảnh cũ `69df23a30b` + bằng chứng cũ còn nguyên).
+- Trên bản debug, mọi thứ tự động bật qua overlay/patch; không có switch runtime. Muốn về bản thường: checkout nhánh `mx4200v1-custom` (hoặc `git revert` các commit debug). Nếu gỡ thủ công:
+  - Xóa `custom-rootfs/lib/mx4dbg.sh`, `custom-rootfs/usr/sbin/mx4dbg-snapshot`, `custom-rootfs/etc/rc.local`; khôi phục `custom-rootfs/etc/uci-defaults/99-mx4200v1-custom` về bản thường.
+  - Khôi phục `package/kernel/nss-wifi-drv/files/nss-wifi.init`, `package/kernel/nss-wifi-drv/src/{nss_core.c,nss_wifili.c,nss_meminfo.c,nss_ring.c}`.
+  - Khôi phục `target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh`, `target/linux/qualcommax/files/drivers/net/ethernet/qualcomm/{qca_edma.c,qca_ppe_main.c,qca_ppe_flow_offload.c}`.
+  - Xóa `target/linux/qualcommax/patches-7.3/0990-mx4dbg-usb-core-xhci-dwc3-storage-phy.patch`, `0991-mx4dbg-soc-mtd-wcss-clocks-thermal-storage.patch`, `package/kernel/mac80211/patches/ath11k/999-mx4dbg-ath11k-lifecycle.patch`.
+  - Khôi phục config/verifier/build scripts về bản thường (`configs/mx4200v1-custom.config`, `scripts/mx4200v1-custom/{build.sh,prepare.sh,verify-config.sh,verify-artifacts.sh,verify-rootfs.py}`), xóa test `tests/mx4dbg-mock.sh`; khôi phục `verify-mocks.sh`.
+  - Xóa/khôi phục tài liệu nếu muốn; không có thay đổi thư mục mạng/không ghi flash nên chỉ cần build lại ảnh thường và kiểm tra.
+- Kiểm tra đã gỡ sạch (trên bản thường):
+  ```sh
+  test ! -e custom-rootfs/lib/mx4dbg.sh
+  test ! -e custom-rootfs/usr/sbin/mx4dbg-snapshot
+  test ! -e target/linux/qualcommax/patches-7.3/0990-mx4dbg-usb-core-xhci-dwc3-storage-phy.patch
+  test ! -e package/kernel/mac80211/patches/ath11k/999-mx4dbg-ath11k-lifecycle.patch
+  ! grep -RInE 'MX4DBG|mx4dbg|WIFI_TIMEOUT|WIFI_CORE|UPG_PRE|UPG_NAND' \
+      custom-rootfs package target/linux/qualcommax scripts/mx4200v1-custom \
+      --exclude=DEBUG-LOGS.md
+  git diff e030101f21 -- . ':!DEBUG-LOGS.md'   # phải rỗng khi đã revert hết
+  ```
+- Không thêm phụ thuộc/build requirement; nếu helper/logger lỗi hoặc thiếu, boot/upgrade vẫn hoạt động như bản thường (đã kiểm bằng mock trước/sau cho success/fail/mất logger).
+
+## 9. Bằng chứng build/debug và kiểm chứng
+
+**DEBUG_BUILD_EVIDENCE_PLACEHOLDER**

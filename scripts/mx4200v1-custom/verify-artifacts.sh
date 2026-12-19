@@ -13,7 +13,7 @@ UNSQUASHFS="${UNSQUASHFS:-$ROOT/staging_dir/host/bin/unsquashfs4}"
 
 KERNEL_LIMIT=6291456
 REF_KERNEL_SIZE=6149008
-EXPECTED_IMAGE=openwrt-mx4200v1-custom-qualcommax-ipq807x-linksys_mx4200v1-squashfs-sysupgrade.bin
+EXPECTED_IMAGE=openwrt-mx4200v1-debug-qualcommax-ipq807x-linksys_mx4200v1-squashfs-sysupgrade.bin
 
 fail() { echo "VERIFY FAILED: $*" >&2; exit 1; }
 
@@ -96,8 +96,8 @@ for key, want in checks.items():
         raise SystemExit(f"metadata {key}: {data.get(key)!r} != {want!r}")
 ver = data.get("version", {})
 expected = {
-    "dist": "OpenWrt-MX4200v1-Custom",
-    "version": "custom-1.0",
+    "dist": "OpenWrt-MX4200v1-Debug",
+    "version": "debug-1.0",
     "target": "qualcommax/ipq807x",
     "board": "linksys_mx4200v1",
 }
@@ -127,8 +127,8 @@ for line in \
 	'CONFIG_PACKAGE_adblock-fast=y' \
 	'CONFIG_PACKAGE_pbr=y' \
 	'CONFIG_PACKAGE_luci-ssl-openssl=y' \
-	'CONFIG_VERSION_DIST="OpenWrt-MX4200v1-Custom"' \
-	'CONFIG_VERSION_NUMBER="custom-1.0"'; do
+	'CONFIG_VERSION_DIST="OpenWrt-MX4200v1-Debug"' \
+	'CONFIG_VERSION_NUMBER="debug-1.0"'; do
 	grep -qxF "$line" "$ROOT/.config" || fail "full .config missing: $line"
 done
 [[ -s "$STAGE/config.buildinfo" ]] || fail "config.buildinfo is empty"
@@ -145,6 +145,45 @@ rm -rf "$tmp/rootfs"
 "$UNSQUASHFS" -no-progress -ignore-errors -no-exit-code -d "$tmp/rootfs" "$KDIR/root" >"$tmp/unsquashfs.log" 2>&1 ||
 	{ cat "$tmp/unsquashfs.log" >&2; fail "unsquashfs failed"; }
 sh -n "$tmp/rootfs/lib/upgrade/keep-apk-conffiles.sh" || fail "keep-apk-conffiles.sh syntax invalid"
+sh -n "$tmp/rootfs/lib/mx4dbg.sh" || fail "mx4dbg.sh syntax invalid"
+sh -n "$tmp/rootfs/usr/sbin/mx4dbg-snapshot" || fail "mx4dbg-snapshot syntax invalid"
+
+# Debug markers must exist in the compiled kernel/modules, not only sources.
+VMLINUX=$(find "$ROOT/build_dir" -path '*/linux-qualcommax_ipq807x/linux-*/vmlinux' -type f -print -quit)
+[[ -f "$VMLINUX" ]] || fail "compiled vmlinux not found for marker check"
+mapfile -t KO_FILES < <(find "$tmp/rootfs/lib/modules" -type f -name '*.ko' | sort)
+(( ${#KO_FILES[@]} > 0 )) || fail "no compiled kernel modules in rootfs"
+require_marker() {
+	local marker="$1"; shift
+	grep -a -q -F "$marker" "$@" 2>/dev/null ||
+		fail "compiled marker missing: $marker"
+	echo "compiled marker OK: $marker"
+}
+require_marker_file() {
+	local basis="$1" marker="$2" file
+	file=$(find "$tmp/rootfs/lib/modules" -type f -name "$basis" -print -quit)
+	[[ -n "$file" && -f "$file" ]] || fail "compiled module missing: $basis"
+	grep -a -q -F "$marker" "$file" 2>/dev/null ||
+		fail "compiled marker '$marker' missing in module $basis"
+	echo "module marker OK: $basis ($marker)"
+}
+for marker in "MX4DBG evt=EDMA_" "MX4DBG evt=PPE_" "MX4DBG evt=NAND_" \
+	"MX4DBG evt=WCSS_" "MX4DBG evt=CPUFREQ_" "MX4DBG evt=CPR4_" \
+	"MX4DBG evt=WDT_" "MX4DBG evt=TSENS_" "MX4DBG evt=ZRAM_" \
+	"MX4DBG evt=I2C_QUP_" "MX4DBG evt=LED_PCA963X_" \
+	"MX4DBG evt=USB_" "MX4DBG evt=NSS_" "MX4DBG evt=ATH11K_"; do
+	require_marker "$marker" "$VMLINUX" "${KO_FILES[@]}"
+done
+for marker in "MX4DBG evt=EDMA_" "MX4DBG evt=PPE_" "MX4DBG evt=NAND_" "MX4DBG evt=WCSS_"; do
+	require_marker "$marker" "$VMLINUX"
+done
+require_marker_file nss-wifi-drv.ko "MX4DBG evt=NSS_"
+require_marker_file ath11k.ko "MX4DBG evt=ATH11K_"
+require_marker_file dwc3.ko "MX4DBG evt=USB_"
+require_marker_file xhci-hcd.ko "MX4DBG evt=USB_"
+require_marker_file usb-storage.ko "MX4DBG evt=USB_"
+require_marker_file uas.ko "MX4DBG evt=USB_"
+
 cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.init" ||
 	fail "rootfs nss-wifi.init does not match packaged source"
 cmp -s "$tmp/rootfs/lib/upgrade/platform.sh" "$ROOT/target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh" ||

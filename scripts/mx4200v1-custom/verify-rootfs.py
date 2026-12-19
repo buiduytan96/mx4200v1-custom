@@ -132,6 +132,9 @@ def main():
         ("etc/config/adblock-fast", False),
         ("etc/config/uhttpd", False),
         ("etc/config/rpcd", False),
+        ("lib/mx4dbg.sh", False),
+        ("usr/sbin/mx4dbg-snapshot", True),
+        ("etc/rc.local", False),
         ("etc/ssh/sshd_config", False),
         ("usr/sbin/sshd", True),
         ("usr/bin/openssl", True),
@@ -210,6 +213,7 @@ def main():
         expect("sqm.eth1.script" in text, "first-boot overlay must target sqm.eth1")
         expect("ppe_cake.qos" in text, "first-boot overlay must select ppe_cake.qos")
         expect("redirect_https" in text, "first-boot overlay must enable uhttpd HTTPS redirect")
+        expect("mx4dbg UCI_" in text, "debug overlay must emit MX4DBG UCI events")
 
     # Optional services: every shipped switch/rule/list must default to disabled.
     ab = parse_uci("etc/config/adblock-fast")
@@ -264,8 +268,8 @@ def main():
     # Build label and revision inside the image. /etc/openwrt_version is
     # VERSION_CODE (falling back to REVISION), not VERSION_NUMBER.
     relmap = parse_release("etc/openwrt_release")
-    expect(relmap.get("DISTRIB_ID") == "OpenWrt-MX4200v1-Custom", "wrong DISTRIB_ID")
-    expect(relmap.get("DISTRIB_RELEASE") == "custom-1.0", "wrong DISTRIB_RELEASE")
+    expect(relmap.get("DISTRIB_ID") == "OpenWrt-MX4200v1-Debug", "wrong DISTRIB_ID")
+    expect(relmap.get("DISTRIB_RELEASE") == "debug-1.0", "wrong DISTRIB_RELEASE")
     expect(relmap.get("DISTRIB_TARGET") == "qualcommax/ipq807x", "wrong DISTRIB_TARGET")
     revision = relmap.get("DISTRIB_REVISION", "")
     expect(bool(revision), "DISTRIB_REVISION is empty")
@@ -313,6 +317,9 @@ def main():
                "mktemp" in ptext and
                'linksys_mx_pre_upgrade "$1" || return 1' in ptext,
                "platform.sh linksys upgrade guards missing")
+        expect("mx4dbg_upg" in ptext and "evt=UPG_PRE" not in ptext and
+               "UPG_PRE" in ptext and "UPG_NAND" in ptext and "UPG_FAIL" in ptext,
+               "platform.sh MX4DBG upgrade markers missing")
     nss_init = require_file("etc/init.d/nss-wifi")
     if nss_init:
         ntext = open(nss_init, encoding="utf-8").read()
@@ -320,6 +327,23 @@ def main():
                "not booting NSS core" in ntext and
                "cannot create protection marker" in ntext,
                "nss-wifi.init timeout/marker guards missing")
+        expect("WIFI_TIMEOUT" in ntext and "WIFI_CORE" in ntext and
+               "WIFI_MARKER" in ntext and "WIFI_FALLBACK" in ntext,
+               "nss-wifi.init MX4DBG markers missing")
+    snap = require_file("usr/sbin/mx4dbg-snapshot")
+    if snap:
+        stext = open(snap, encoding="utf-8").read()
+        for ev in ["BOOT", "IDENT", "BOOTPART", "UBI_OVERLAY", "PSTORE",
+                   "WIFI", "USB", "EDMA_PPE", "WAN", "SVC", "DRV", "RES"]:
+            expect(f"mx4dbg {ev} " in stext or f"mx4dbg {ev} \"" in stext,
+                   f"mx4dbg-snapshot missing event {ev}")
+        expect("MX4DBG_SLEEP1" in stext and "MX4DBG_SLEEP3" in stext and
+               "phase post180" in stext, "mx4dbg-snapshot finite schedule missing")
+    rc_local = require_file("etc/rc.local")
+    if rc_local:
+        rtext = open(rc_local, encoding="utf-8").read()
+        expect("mx4dbg-snapshot boot" in rtext,
+               "debug rc.local hook missing")
 
     if errors:
         print("rootfs verification FAILED:", file=sys.stderr)

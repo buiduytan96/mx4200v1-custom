@@ -47,4 +47,7 @@ bash "$VERIFY" "$SEED" .config
 mkdir -p files
 cp -a "$OVERLAY/." files/
 chmod 0755 files/etc/uci-defaults/99-mx4200v1-custom
+if [[ -f files/usr/sbin/mx4dbg-snapshot ]]; then
+	chmod 0755 files/usr/sbin/mx4dbg-snapshot
+fi
 echo "prepare OK: pinned feeds, verified config, overlay copied to files/"

@@ -50,4 +50,4 @@ make -j"$(nproc)"
 
 OUT=$(dirname "$(find bin/targets/qualcommax/ipq807x -maxdepth 2 -name sha256sums -print -quit)")
 [[ -n "$OUT" && -d "$OUT" ]] || { echo "target output directory not found" >&2; exit 1; }
-bash scripts/mx4200v1-custom/verify-artifacts.sh "$OUT" dist
+bash scripts/mx4200v1-custom/verify-artifacts.sh "$OUT" dist-debug
