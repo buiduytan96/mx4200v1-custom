@@ -137,6 +137,7 @@ Không log tên thiết bị, serial, VID/PID, địa chỉ; không log per-URB/
 - Wired: `EDMA_*`, `PPE_*`, `NSS_REMAP`, `NSS_PPE_*`, `WAN`, `EDMA_PPE`, `PPE_LINK`, `PPE_FLOW_PURGE`.
 - WiFi: `WIFI_*`, `WIFI_TIMEOUT/READY/CORE`, `ATH11K_*`, `WCSS_*`, `NSS_WIFI_*`, `NSS_VDEV_REG`, `NSS_POOL`/`NSS_WIFI_POOL`/`NSS_PBUF`, debugfs `wifili_rx/wifili_tx`.
 - Không dump nội dung gói/flow; chỉ đọc counter/debug file sẵn có tại thời điểm cần.
+- **Xác nhận NSS thực sự chạy khi có tải (đối chiếu trước/sau)**: chỉ đọc debugfs, không ghi. Trước khi tạo tải, ghi lại snapshot các file `rx`, `wifili_rx`, `wifili_tx`, `flows`, `redir`, `fw_ports` vào bộ nhớ/terminal (không ghi flash). Chạy tải có kiểm soát riêng từng loại: luồng **wired** qua Ethernet (ví dụ `iperf3` client wired → router) và luồng **WiFi** (client WiFi → router) trong hai lần khác nhau, sau đó đọc lại cùng các file để so sánh số đếm trước/sau. Dấu hiệu NSS/PPE đang xử lý: các counter `rx`/`wifili_rx`/`wifili_tx`/`flows`/`redir` tăng tương ứng khi có tải; log có `NSS_BOOT result=ok`, `NSS_REMAP ring=0 rc=0`, `NSS_PPE_RESTORE rc=0`, `NSS_PPE_STEERING enabled=1 rc=0`, `NSS_POOL/NSS_PBUF` rc=0, `NSS_WIFI_START rc=0`, `ATH11K_FW_READY/ATH11K_FW_START result=ok`. Cảnh báo: nếu counter không tăng khi có tải, hoặc có `WIFI_FALLBACK`, `WIFI_TIMEOUT`, `NSS_BOOT result=fail`, `NSS_FAULT`, `NSS_REFILL_FAIL`, `NSS_PBUF result=fail`, `NSS_WIFI_SOC_FAIL` (ratelimited), thì không kết luận NSS/PPE đang offload; kiểm tra `rx replenished hw_desc_unavailable/pool no_pb/alloc/alloc_fail`, `tx ... hw_ring_full/desc_fail/dropped` để thấy drop/descriptor exhaustion. Tách wired và WiFi bằng đúng nhóm counter/log ở trên; không suy từ link speed 5000 Mbps và không cần bật packet capture. Không dùng lệnh ghi vào debugfs (`boot`/`fault`).
 
 ## 6. Đọc, lọc và lưu log ra máy ngoài
 
@@ -148,23 +149,62 @@ logread | grep -E 'evt=(WIFI|USB|NSS|EDMA|PPE|ATH11K|WCSS|UPG)'
 dmesg | grep -E 'evt=(USB|NSS|EDMA|PPE|NAND|WCSS|ATH11K|CPUFREQ|CPR4|WDT|TSENS|ZRAM|I2C|LED)'
 ```
 
-Lưu ra máy ngoài (ví dụ máy quản trị, file chỉ trên máy ngoài):
+### 6.1 Thu log qua SSH chỉ trên tuyến Ethernet đã xác minh
+
+**Cảnh báo**: không dùng địa chỉ mặc định `192.168.1.1` làm đích SSH, vì máy quản trị có thể đang có gateway WiFi khác cũng dùng IP đó. Chỉ dùng SSH khi ảnh đã có SSH hợp lệ (khóa/mật khẩu do người dùng tự cấu hình); ảnh debug mặc định **không** cho root đăng nhập SSH bằng mật khẩu/rỗng (xem mục 1 tài liệu custom). Không bật SSH, không đổi cấu hình mạng/flash, không dùng `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null` hay tự động chấp nhận host key mới/đổi sau flash.
+
+Thực hiện trên máy quản trị đã cắm cáp Ethernet vào LAN MX4200v1 (không dùng WiFi của máy quản trị cho phiên này):
+
 ```sh
-ssh root@192.168.1.1 'logread | grep MX4DBG' > mx4200-debug-syslog.txt
-ssh root@192.168.1.1 'dmesg | grep MX4DBG'   > mx4200-debug-dmesg.txt
+# 1. Xác định interface Ethernet vật lý và IPv4 DHCP hiện tại của nó (không dùng wlan/wl*).
+ip -4 addr show
+HOST_ETH_IF="${HOST_ETH_IF:?dat ten interface Ethernet da xac minh}"
+HOST_ETH_IP="${HOST_ETH_IP:?dat IPv4 DHCP hien tai cua interface Ethernet da xac minh, khong dung IP WiFi}"
+ROUTER_LAN_IP="${ROUTER_LAN_IP:?dat IPv4 LAN MX4200v1 da xac minh tu DHCP lease/neighbor}"
+
+# 2. Xác nhận tuyến đi đúng interface Ethernet và có neighbor trên Ethernet đó.
+ip -4 route get "${ROUTER_LAN_IP}" from "${HOST_ETH_IP}"   # phải hiện "dev ${HOST_ETH_IF}" và "src ${HOST_ETH_IP}"
+ip -4 neigh show to "${ROUTER_LAN_IP}" dev "${HOST_ETH_IF}" # phải có lladdr đúng thiết bị (không dán MAC vào log)
 ```
-Không đưa mật khẩu/khóa vào lệnh; không bật remote syslog (không đổi cấu hình mạng/flash). Trong ramfs/sysupgrade, log `UPG_*` ra console/kmsg; nếu cần lưu, chụp serial console hoặc đọc `logread`/`dmesg` trước khi reboot (RAM). Log mất khi reboot; pstore/ramoops chỉ được kiểm tra hiện diện, không được dùng để lưu log MX4DBG.
+
+Chỉ tiếp tục nếu `ip -4 route get` hiện đúng `dev ${HOST_ETH_IF}` và `src ${HOST_ETH_IP}`, và neighbor khớp thiết bị MX4200v1 đã biết. Nếu không xác nhận được tuyến/neighbor: **không SSH**; dùng trực tiếp LuCI → System → System Log (hoặc `logread` qua serial console) trên tuyến đã xác minh, lọc/copy các dòng `MX4DBG`.
+
+Khi đã có SSH hợp lệ và đã xác minh tuyến, dùng `ssh -b` theo IPv4 Ethernet hiện tại và `HostKeyAlias` riêng thiết bị (không trùng tên/địa chỉ với gateway WiFi cùng IP):
+
+```sh
+# Lần đầu: xác minh fingerprint host key qua kênh tin cậy (serial/LuCI đã xác minh) rồi mới thêm
+# known_hosts cho alias này; không bỏ qua kiểm tra host key.
+ssh -4 -b "${HOST_ETH_IP}" \
+    -o HostKeyAlias=mx4200v1-debug-lan \
+    -o StrictHostKeyChecking=yes \
+    root@"${ROUTER_LAN_IP}" 'logread | grep MX4DBG' > mx4200-debug-syslog.txt
+ssh -4 -b "${HOST_ETH_IP}" \
+    -o HostKeyAlias=mx4200v1-debug-lan \
+    -o StrictHostKeyChecking=yes \
+    root@"${ROUTER_LAN_IP}" 'dmesg | grep MX4DBG' > mx4200-debug-dmesg.txt
+```
+
+- Sau khi flash ảnh mới, host key SSH có thể đổi; **không** tự xóa/chấp nhận key mới. Chỉ cập nhật `known_hosts` cho alias `mx4200v1-debug-lan` sau khi xác minh fingerprint mới qua kênh tin cậy. Nếu không xác minh được, không SSH; dùng LuCI System Log/serial trên tuyến đã xác minh.
+- Không đưa mật khẩu/khóa vào lệnh; không bật remote syslog (không đổi cấu hình mạng/flash). Trong ramfs/sysupgrade, log `UPG_*` ra console/kmsg; nếu cần lưu, chụp serial console hoặc đọc `logread`/`dmesg` trước khi reboot (RAM). Log mất khi reboot; pstore/ramoops chỉ được kiểm tra hiện diện, không được dùng để lưu log MX4DBG.
 
 ## 7. Hướng dẫn đo USB đọc không phá dữ liệu (chỉ sau khi tự flash, không thực hiện bởi agent)
 
-Không ghi thiết bị USB, không format, không mount ghi. Dùng ổ USB3 có dữ liệu test hoặc ổ trống đã được phép; chỉ đọc:
+Không ghi thiết bị USB, không format, không mount ghi. BusyBox trong ảnh **không có** `lsblk`, `blockdev` và `dd status=progress` (`CONFIG_LSBLK`/`CONFIG_BLOCKDEV`/`CONFIG_FEATURE_DD_STATUS` tắt); `dd` của BusyBox có `bs/count/if/of/iflag=direct` (`CONFIG_DD=y`, `CONFIG_FEATURE_DD_IBS_OBS=y`). Chỉ dùng lệnh có trong BusyBox:
 ```sh
-lsblk -o NAME,SIZE,TRAN,MODEL        # MODEL chỉ xem tại chỗ, không dán vào log MX4DBG
-blockdev --getsize64 /dev/sdX
-dd if=/dev/sdX of=/dev/null bs=1M count=1024 iflag=direct status=progress
+# Liệt kê block device và kiểm tra đây đúng là ổ USB (chỉ xem tại chỗ, không dán serial/tên/MAC vào log).
+ls /sys/block
+SD=sdX                              # thay bằng tên ổ USB3 đã xác minh, KHÔNG đoán bừa
+cat /sys/block/${SD}/removable      # phải là 1 với ổ USB rời
+cat /sys/block/${SD}/size           # số sector 512 byte; tự tính giới hạn đọc, không vượt quá
+readlink -f /sys/block/${SD}        # kiểm tra đường dẫn có thành phần usb; không dán đường dẫn vào log
+grep -q " /dev/${SD}" /proc/mounts && echo "DANG MOUNT - KHONG DD" || echo "unmounted"
+
+# Chỉ đọc, không bao giờ dùng of=/dev/sdX; count phải <= (size*512/1048576).
+dd if=/dev/${SD} of=/dev/null bs=1M count=512 iflag=direct
 ```
-- `USB_SPEED speed=super-speed mbps=5000` / `speed=high-speed mbps=480` chỉ là tốc độ **link negotiated**; không suy tốc độ thực từ link. `dd` đo throughput đọc thực tế (không ghi). So sánh với kỳ vọng USB3 SuperSpeed; nếu log chỉ High-Speed 480 hoặc có `USB_PORT_RETRY/FAIL`, kiểm tra cáp/port/nguồn/PHY. `USB_STORAGE driver=uas` vs `usb-storage` cho biết driver bind.
-- Không log serial/VID/PID/tên thiết bị; không ghi bằng `dd of=/dev/sdX`.
+- Kiểm tra kỹ `SD` là **đúng ổ USB3 test** và không mount trước khi chạy; nếu không chắc, dừng lại. Không ghi, không format, không dùng `dd of=` vào thiết bị; chỉ `if=/dev/${SD} of=/dev/null`. Nếu ổ nhỏ hơn 512 MiB, giảm `count` theo `size`; có thể dùng `count=1`/`count=64` để thử ngắn trước.
+- `USB_SPEED speed=super-speed mbps=5000` / `speed=high-speed mbps=480` chỉ là tốc độ **link negotiated**; **không tính 5000 Mbps là thông lượng**. `dd` đo đọc thực tế (không ghi); ghi nhận thời gian bằng `date +%s` trước/sau nếu cần tính MB/s, hoặc đọc dòng tổng kết của `dd`/serial. So sánh với kỳ vọng USB3 SuperSpeed; nếu log chỉ High-Speed 480 hoặc có `USB_PORT_RETRY/FAIL`, kiểm tra cáp/port/nguồn/PHY. `USB_STORAGE driver=uas` vs `usb-storage` cho biết driver bind.
+- Không log serial/VID/PID/tên thiết bị; không đưa tên/model ổ vào lệnh/log MX4DBG.
 
 ## 8. Giới hạn và cách tắt/gỡ sạch về bản thường
 
@@ -228,5 +268,5 @@ dd if=/dev/sdX of=/dev/null bs=1M count=1024 iflag=direct status=progress
 - **Giữ ảnh custom 69df23a30b + bằng chứng cũ**: `E:\wifi-free-blan\firmware\candidates\mx4200v1-custom-69df23a30b\...squashfs-sysupgrade.bin` vẫn hash `b8628aab594c53e2d6ae1753cf717b2a770cece76fede908b5be64a6cc1afecd`; `dist/` Linux cũ vẫn hash trên; ảnh gốc official trong `firmware/` không bị ghi đè; ảnh thường trong `bin/targets/.../old-normal-69df23a30b/` chỉ được dời sang thư mục con để target output incremental chỉ còn đúng một ảnh debug, không xóa.
 - **Kiểm tra gỡ sạch**: archive sạch của nhánh thường `mx4200v1-custom` (HEAD `e030101f21`) không có `custom-rootfs/lib/mx4dbg.sh`, `usr/sbin/mx4dbg-snapshot`, patch `0990/0991/999`; `grep -RInE 'MX4DBG|mx4dbg|WIFI_TIMEOUT|WIFI_CORE|UPG_PRE|UPG_NAND' custom-rootfs package target/linux/qualcommax scripts/mx4200v1-custom --exclude=DEBUG-LOGS.md` không có kết quả. Nhánh production/ảnh cũ giữ nguyên mặc định.
 - **Dòng tham chiếu driver** (tại commit `6197974752`): `nss_core.c:448,451,534,749,856,861,882,926,933,944,947,984,999,1004,1009,1019,1029,1053,1084,1462,1601`; `nss_meminfo.c:365,367`; `nss_ring.c:619,634,946,950`; `nss_wifili.c:245,361,409,1173,2561,2712,2744,2749,2767,2806,2845`; `qca_edma.c:376,2669,2847,4428,4433,4459,4506,4535,5051,5066`; `qca_ppe_main.c:1081,1785,1860,3113,3122,3142,3177,3463,3474`; `qca_ppe_flow_offload.c:2307`. Kernel driver patch thêm: `0990-mx4dbg-usb-core-xhci-dwc3-storage-phy.patch` (dwc3-qcom/core/host, xhci-plat/hub, core/hub, uas/usb-storage, phy qmp/qusb2), `0991-mx4dbg-soc-mtd-wcss-clocks-thermal-storage.patch` (qcom_nandc, qcom_q6v5_wcss_sec, qcom-cpufreq-nvmem, cpr4, qcom-wdt, tsens, zram, i2c-qup, leds-pca963x), `999-mx4dbg-ath11k-lifecycle.patch` (ath11k core/ahb/qmi).
-- **Giới hạn**: chưa flash/chạy trên phần cứng thật; mọi kiểm chứng là tĩnh/build/offline mock/cross-check. Không đo tốc độ USB thực hay NSS runtime trên router (theo yêu cầu không chạm router/không ghi USB); log USB chỉ cho biết link negotiated và driver storage/UAS, còn throughput phải đo đọc `dd if=/dev/sdX of=/dev/null iflag=direct` sau khi tự flash. Log `UPG_*` không thấy bước flash đầu từ firmware official. Log nằm RAM/kmsg, mất khi reboot; không dùng pstore để lưu log.
+- **Giới hạn**: chưa flash/chạy trên phần cứng thật; mọi kiểm chứng là tĩnh/build/offline mock/cross-check. Không đo tốc độ USB thực hay NSS runtime trên router (theo yêu cầu không chạm router/không ghi USB); log USB chỉ cho biết link negotiated và driver storage/UAS, còn throughput phải đo đọc BusyBox-compatible `dd if=/dev/$SD of=/dev/null bs=1M count=... iflag=direct` sau khi tự flash. Log `UPG_*` không thấy bước flash đầu từ firmware official. Log nằm RAM/kmsg, mất khi reboot; không dùng pstore để lưu log.
 
