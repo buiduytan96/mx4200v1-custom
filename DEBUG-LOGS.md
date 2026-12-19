@@ -19,10 +19,10 @@ Helper: `custom-rootfs/lib/mx4dbg.sh` — `mx4dbg()` (dòng ~12) và `mx4dbg_con
 | File: hàm/dòng | Mã sự kiện | Mục đích / nội dung | Thời điểm |
 |---|---|---|---|
 | `custom-rootfs/etc/uci-defaults/99-mx4200v1-custom:10,14,19,23,26,34-58,64,68,71` | `UCI_SKIP`, `UCI_START`, `UCI_HTTPS`, `UCI_SQM`, `UCI_DONE`, `UCI_FAIL` | UCI defaults: marker cũ, bật redirect HTTPS, đổi queue `sqm.eth1` stock sang `ppe_cake.qos` (hoặc giữ queue user), lỗi từng stage, hoàn tất marker. Không log raw config. | Boot lần đầu (hoặc retry nếu commit lỗi) |
-| `custom-rootfs/etc/rc.local:3` | hook `mx4dbg-snapshot boot` | Chạy một lần cuối init; lỗi bị bỏ qua; không sửa hành vi stock khác. | Cuối init |
-| `custom-rootfs/usr/sbin/mx4dbg-snapshot:199` | `BOOT phase=init` | Đánh dấu boot snapshot đã chạy (one-shot qua `/tmp/.mx4dbg_boot_done`). | Cuối init |
+| `custom-rootfs/etc/init.d/mx4dbg` (`START=97`) + symlink `custom-rootfs/etc/rc.d/S97mx4dbg -> ../init.d/mx4dbg` | launcher `mx4dbg-snapshot boot` nền | Init service riêng, chạy sau `S95done/rc.local`; không nằm trong keep list backup nên restore stock/custom `/etc/rc.local` không đè được; không sửa rc.local người dùng; gọi snapshot trong nền, trả về ngay. Legacy hook trong rc.local cũ (nếu còn) gọi cùng snapshot, guard một lần. | S97 |
+| `custom-rootfs/usr/sbin/mx4dbg-snapshot:193-227` | `BOOT phase=init` | `boot` nhận một lần bằng guard atomic `( set -C; : > "$DONE" ) 2>/dev/null || exit 0`; mặc định chạy `run_boot_snapshot` trong nền (`</dev/null >/dev/null 2>&1 &`) rồi trả về ngay; `MX4DBG_NO_SPAWN=1` chỉ dùng test offline để chạy đồng bộ. Worker nền log boot xong ngủ 15/45/120 s, chạy `phase` rồi thoát. | Cuối init (nền) + 15/60/180 s |
 | `mx4dbg-snapshot:log_identity:32` | `IDENT` | `model`, `release`, `revision` (không dump file release). | Cuối init |
-| `mx4dbg-snapshot:log_ssh_hostkey:35-54` (event `:54`; gọi boot `:201`, post `:223`) | `SSH_HOSTKEY fp=SHA256:...` hoặc `fp=unavailable` | Chỉ kiểm tra `/etc/ssh/ssh_host_ed25519_key.pub` là file regular, không symlink; gọi `/usr/bin/ssh-keygen -l -E sha256 -f` (không mở private); xác nhận đúng bit/type `(ED25519)`, một dòng, token `SHA256:` + 43 ký tự base64 OpenSSH (`A-Za-z0-9+/`); chỉ log token hoặc `unavailable`. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_ssh_hostkey:35-54` (event `:54`; gọi run_boot `:196`, post `:230`) | `SSH_HOSTKEY fp=SHA256:...` hoặc `fp=unavailable` | Chỉ kiểm tra `/etc/ssh/ssh_host_ed25519_key.pub` là file regular, không symlink; gọi `/usr/bin/ssh-keygen -l -E sha256 -f` (không mở private); xác nhận đúng bit/type `(ED25519)`, một dòng, token `SHA256:` + 43 ký tự base64 OpenSSH (`A-Za-z0-9+/`); chỉ log token hoặc `unavailable`. | Cuối init + 15/60/180 s |
 | `mx4dbg-snapshot:log_bootpart:66` | `BOOTPART slot=1|2|unknown` | `fw_printenv -n boot_part`, chỉ log khi đúng 1/2; không log full env. | Cuối init |
 | `mx4dbg-snapshot:log_ubi_overlay:76` | `UBI_OVERLAY` | Số UBI volume, `overlay` mount yes/no, số MTD. | Cuối init |
 | `mx4dbg-snapshot:log_pstore:84` | `PSTORE` | Số entry `/sys/fs/pstore`, `ramoops` module hiện diện; không đọc nội dung pstore. | Cuối init |
@@ -34,7 +34,9 @@ Helper: `custom-rootfs/lib/mx4dbg.sh` — `mx4dbg()` (dòng ~12) và `mx4dbg_con
 | `mx4dbg-snapshot:log_drivers:166` | `DRV` | `cpufreq` kHz, số thermal zone + max mC, watchdog count/state, số I2C device/LED/gpiochip/hci. Không đọc thanh ghi, chỉ sysfs. | Cuối init + 15/60/180 s |
 | `mx4dbg-snapshot:log_res:190` | `RES phase=post15|post60|post180` | RAM (`MemTotal/MemAvailable/SwapTotal/SwapFree`), loadavg 1/5/15, CPU busy % mẫu 1 s trong tiến trình nền, `zram0/disksize`. | 15 s, 60 s, 180 s sau boot (hữu hạn, sau đó thoát) |
 
-Lịch post-boot: `mx4dbg-snapshot boot` spawn nền: `sleep 15 -> post15; sleep 45 -> post60; sleep 120 -> post180` (có thể override `MX4DBG_SLEEP1/2/3` chỉ khi test offline); đúng 3 lần `RES`, không vòng lặp vô hạn.
+Lịch post-boot: worker nền của `mx4dbg-snapshot boot` log boot xong: `sleep 15 -> post15; sleep 45 -> post60; sleep 120 -> post180` (có thể override `MX4DBG_SLEEP1/2/3` chỉ khi test offline); đúng 3 lần `RES`, hữu hạn rồi thoát. `MX4DBG_NO_SPAWN=1` chỉ dùng test offline để chạy đồng bộ, không đưa vào ảnh.
+
+**Vì sao dùng init service riêng thay `/etc/rc.local`?** `/etc/rc.local` nằm trong keep list sysupgrade (`package/base-files/files/lib/upgrade/keep.d/base-files-essential`), nên backup official/stock/custom ghi đè hook debug của ảnh cũ và làm mất snapshot. `/etc/init.d/mx4dbg` + `/etc/rc.d/S97mx4dbg` là file mới của image, không nằm trong keep list nên restore `/etc/rc.local` không đè được. Service không sửa `/etc/rc.local`; khi nâng cấp từ ảnh debug cũ còn legacy hook, cả hai đường đều gọi cùng snapshot nhưng guard atomic bảo đảm chỉ một lần, cả hai trả về nhanh (không chặn boot/SSH/network/bootcount).
 
 ## 3. WiFi/ath11k/NSS init (userspace)
 
@@ -234,16 +236,20 @@ dd if=/dev/${SD} of=/dev/null bs=1M count=512 iflag=direct
 
 - Log chỉ có trong nhánh debug; nhánh `mx4200v1-custom` giữ nguyên (không debug file, không patch, nhãn Custom, ảnh cũ `69df23a30b` + bằng chứng cũ còn nguyên).
 - Trên bản debug, mọi thứ tự động bật qua overlay/patch; không có switch runtime. Muốn về bản thường: checkout nhánh `mx4200v1-custom` (hoặc `git revert` các commit debug). Nếu gỡ thủ công:
-  - Xóa `custom-rootfs/lib/mx4dbg.sh`, `custom-rootfs/usr/sbin/mx4dbg-snapshot`, `custom-rootfs/etc/rc.local`; khôi phục `custom-rootfs/etc/uci-defaults/99-mx4200v1-custom` về bản thường.
+  - Xóa `custom-rootfs/lib/mx4dbg.sh`, `custom-rootfs/usr/sbin/mx4dbg-snapshot`, `custom-rootfs/etc/init.d/mx4dbg`, symlink `custom-rootfs/etc/rc.d/S97mx4dbg`; khôi phục `custom-rootfs/etc/uci-defaults/99-mx4200v1-custom` về bản thường. Bản mới không còn `custom-rootfs/etc/rc.local`.
   - Khôi phục `package/kernel/nss-wifi-drv/files/nss-wifi.init`, `package/kernel/nss-wifi-drv/src/{nss_core.c,nss_wifili.c,nss_meminfo.c,nss_ring.c}`.
   - Khôi phục `target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh`, `target/linux/qualcommax/files/drivers/net/ethernet/qualcomm/{qca_edma.c,qca_ppe_main.c,qca_ppe_flow_offload.c}`.
   - Xóa `target/linux/qualcommax/patches-7.3/0990-mx4dbg-usb-core-xhci-dwc3-storage-phy.patch`, `0991-mx4dbg-soc-mtd-wcss-clocks-thermal-storage.patch`, `package/kernel/mac80211/patches/ath11k/999-mx4dbg-ath11k-lifecycle.patch`.
-  - Khôi phục config/verifier/build scripts về bản thường (`configs/mx4200v1-custom.config`, `scripts/mx4200v1-custom/{build.sh,prepare.sh,verify-config.sh,verify-artifacts.sh,verify-rootfs.py}`), xóa test `tests/mx4dbg-mock.sh`; khôi phục `verify-mocks.sh`.
+  - Khôi phục config/verifier/build scripts về bản thường (`configs/mx4200v1-custom.config`, `scripts/mx4200v1-custom/{build.sh,prepare.sh,verify-config.sh,verify-artifacts.sh,verify-rootfs.py}`), xóa test `tests/mx4dbg-mock.sh`, `tests/rc-local-restore-mock.sh`; khôi phục `verify-mocks.sh`.
+  - **Thiết bị đã từng chạy ảnh debug cũ**: gỡ legacy hook khỏi `/etc/rc.local` (xóa đúng comment/hook MX4DBG `mx4dbg-snapshot boot`, giữ lệnh người dùng; không để lại hook trong backup/production), xóa `/etc/init.d/mx4dbg` và `/etc/rc.d/S97mx4dbg` nếu có; kiểm tra `grep -nE 'MX4DBG|mx4dbg' /etc/rc.local` phải rỗng.
   - Xóa/khôi phục tài liệu nếu muốn; không có thay đổi thư mục mạng/không ghi flash nên chỉ cần build lại ảnh thường và kiểm tra.
 - Kiểm tra đã gỡ sạch (trên bản thường):
   ```sh
   test ! -e custom-rootfs/lib/mx4dbg.sh
   test ! -e custom-rootfs/usr/sbin/mx4dbg-snapshot
+  test ! -e custom-rootfs/etc/init.d/mx4dbg
+  test ! -L custom-rootfs/etc/rc.d/S97mx4dbg
+  test ! -e custom-rootfs/etc/rc.local
   test ! -e target/linux/qualcommax/patches-7.3/0990-mx4dbg-usb-core-xhci-dwc3-storage-phy.patch
   test ! -e package/kernel/mac80211/patches/ath11k/999-mx4dbg-ath11k-lifecycle.patch
   ! grep -RInE 'MX4DBG|mx4dbg|WIFI_TIMEOUT|WIFI_CORE|UPG_PRE|UPG_NAND' \
@@ -296,6 +302,7 @@ dd if=/dev/${SD} of=/dev/null bs=1M count=512 iflag=direct
 
 ### 9.2 Bản build DEBUG mới thêm SSH_HOSTKEY (c010692041)
 
+> Lưu ý sau khi chạy thực tế: backup official giữ `/etc/rc.local` stock đè hook debug của ảnh này nên mất snapshot. Ảnh `c010692041` đã cài không bị sửa; fix nguồn cho lần build sau ở mục 9.3.
 - **Nhánh/commit code**: `mx4200v1-custom-debug`, commit code `844a6542ac` (thêm `SSH_HOSTKEY`, verifier, mock) và `c010692041` (sửa điều kiện verifier default `/usr/bin/ssh-keygen`); commit tài liệu sau đó chỉ cập nhật `DEBUG-LOGS.md`. Revision trong ảnh/metadata: `r0+39722-c010692041`; `profiles.json` `git_commit=c01069204127d32498d3e8120971b775750f4081`.
 - **Build incremental**: WSL Debian 13 (trixie), `PATH` có `local-tools/bin` cho `gawk`/`wget` host; `bash scripts/mx4200v1-custom/build.sh` (không `make clean`), `SOURCE_DATE_EPOCH=1797642806`; kết quả `BUILD_SH_EXIT=0`, `VERIFY OK`.
 - **Ảnh debug mới xuất riêng** (không ghi đè ảnh cũ):
@@ -311,3 +318,14 @@ dd if=/dev/${SD} of=/dev/null bs=1M count=512 iflag=direct
   - `bun recovery/mx4200v1-check/verify-squashfs-rootfs.ts <new.bin> --sha256 9f52c523...` → `PASS`; `rootfs_full_read`: 154 dirs, 1290 regular files (54993637 bytes), 277 symlinks (4106 bytes), 1 special char device `dev/console` (không tạo), 1723/1723 inodes, 58/58 fragments, 17 metadata + 243 data blocks; regular content SHA-256 `f6fa53fc09e558b795419f3b50f7f99e1e0b2b82517538f3173b26338e9740f4`; tree digest `fd9f1f9720b9bda91627b169449709afe5f3df7273f1eec3f1c61e6d26a165ef`; `FLASH_ELIGIBLE: NO`.
 - **Ảnh cũ giữ nguyên**: debug `6197974752` vẫn SHA-256 `39976e90dc25670615c50615ead041d5786864ad060e3d2fe9b0567f1149df73`; custom `69df23a30b` vẫn `b8628aab594c53e2d6ae1753cf717b2a770cece76fede908b5be64a6cc1afecd`. Không chạm router, không flash; chỉ kiểm tra offline.
 - **Review offline / giới hạn**: không thấy lỗi nghiêm trọng ngăn build trong instrumentation cũ; `log_ssh_hostkey` chỉ đọc `.pub`, validate chặt một dòng/type/token, mọi lỗi nuốt và không đổi exit; `ssh-keygen` chạy đồng bộ ngắn ở boot + 3 mốc hữu hạn, không sleep thêm. Chưa test phần cứng thật/không có UART; nếu `SSH_HOSTKEY` là `unavailable` hoặc fingerprint không khớp thì không được tin khóa mới/không SSH. Trước khi flash vẫn cần xác nhận thiết bị, slot, backup, khôi phục và phê duyệt rõ ràng; offline PASS không phải authorization.
+
+### 9.3 Sửa hook boot sau ảnh c010692041 (chưa build ảnh mới)
+
+- **Hiện tượng/nguyên nhân**: backup official giữ `/etc/rc.local` (`keep.d/base-files-essential`) và restore đè hook debug trong overlay `custom-rootfs/etc/rc.local` của ảnh c010; mất snapshot. Không sửa ảnh c010 đã cài, không build firmware mới, không truy cập router/backup thật.
+- **Sửa nguồn** (commit `d02636f13d` trên `mx4200v1-custom-debug`): bỏ `custom-rootfs/etc/rc.local`; thêm init service `custom-rootfs/etc/init.d/mx4dbg` (`START=97`, gọi `mx4dbg-snapshot boot` nền, trả về ngay) + symlink chuẩn `custom-rootfs/etc/rc.d/S97mx4dbg -> ../init.d/mx4dbg`; `prepare.sh` giữ mode 0755 và tạo lại symlink. `mx4dbg-snapshot` nhận one-shot bằng `( set -C; : > "$DONE" )` atomic; mặc định `run_boot_snapshot` chạy nền hữu hạn (`MX4DBG_NO_SPAWN=1` chỉ test sync), không chặn boot; legacy `rc.local` hook (nếu backup cũ còn) và service mới cùng gọi nhưng guard chỉ cho một lần. Không sửa `/etc/rc.local` người dùng; service không chạm rc.local/SSH/network/bootcount.
+- **Verifier**: `verify-rootfs.py` kiểm tra init service/symlink, không có hook MX4DBG trong `/etc/rc.local`, guard atomic/async; `verify-artifacts.sh` kiểm tra overlay không có `etc/rc.local`, init service khớp source, syntax; `verify-mocks.sh` chạy regression mới.
+- **Regression test** `scripts/mx4200v1-custom/tests/rc-local-restore-mock.sh`: mô phỏng sysupgrade restore `/etc/rc.local` stock, custom và legacy hook lên overlay mới; đo thời gian hook, chờ worker hữu hạn `post180`, đếm `BOOT`, kiểm tra `DRV`, hash `/etc/rc.local` không đổi, lệnh custom còn chạy, gọi service lần hai vẫn một snapshot, keep list có `/etc/rc.local` và không có mx4dbg/S97mx4dbg.
+  - **Trước khi sửa**: `RC-LOCAL RESTORE MOCK FAILED: 15 failure(s)` — overlay còn `rc.local`, thiếu init/symlink; restore stock/custom cho `BOOT count=0`; legacy hook chạy đồng bộ `elapsed_ms=1123`, marker đã có.
+  - **Sau khi sửa**: `RC-LOCAL RESTORE MOCK OK` — stock/custom/legacy đều trả về nền (~4–6 ms), worker hữu hạn xong `phase=post180`, đúng 1 `BOOT` + có `DRV`, `/etc/rc.local` hash không đổi, lệnh custom vẫn chạy, gọi service lần 2 vẫn count=1. `verify-mocks.sh` đầy đủ: `UPGRADE MOCK OK`, `NSS-WIFI MOCK OK`, `MX4DBG MOCK OK`, `RC-LOCAL RESTORE MOCK OK`; syntax `py_compile`, `bash -n`, `sh -n` OK.
+  - Verifier mới chạy trên rootfs trích từ ảnh c010 trong `/tmp` (không sửa ảnh) với overlay mới + stock `/etc/rc.local`: PASS; ca âm còn hook cũ: FAIL `debug hook must not be installed in /etc/rc.local`.
+- **Chưa làm/giới hạn**: không build firmware mới, không đổi ảnh c010 `9f52c523...` hay ảnh cũ; không chạm router/backup thật; chưa chạy init service/procd thật trên router (chỉ mock `rc.common` + `/etc/rc.local` trong temp root); lần build sau cần chạy lại `verify-artifacts.sh`/`verify-rootfs.py`/checker và test thực tế trước khi dùng. Khi về production phải gỡ thêm legacy hook khỏi `/etc/rc.local` trên thiết bị (mục 8).
