@@ -372,8 +372,11 @@ static int edma_rx_fill(struct edma_queue *q)
 
 		size = priv->rx_truesize;
 		page = page_pool_dev_alloc(q->page_pool, &off, &size);
-		if (unlikely(!page))
+		if (unlikely(!page)) {
+			pr_info_ratelimited("MX4DBG evt=EDMA_RX_FILL_FAIL ring=%d\n",
+					    q->rxfill);
 			break;
+		}
 
 		rxfill_desc = EDMA_RXFILL_DESC(rxfill_ring, prod);
 
@@ -2663,6 +2666,8 @@ static void edma_qid2rid_fw_set(struct edma_priv *priv, int fw_ring)
 	priv->fw_ring = fw_ring;
 	__edma_qid2rid_set(priv);
 	spin_unlock_irqrestore(&priv->qid2rid_lock, flags);
+	pr_info("MX4DBG evt=EDMA_REMAP fw_ring=%d num_queues=%u\n",
+		fw_ring, priv->num_queues);
 }
 
 static void edma_qid2rid_set(struct edma_priv *priv)
@@ -2839,6 +2844,7 @@ static int edma_reset(struct net_device *netdev, u32 *flags)
 			       priv->tx_ring_size, priv->rx_ring_size);
 	if (!ret)
 		*flags &= ~(ETH_RESET_DMA | shared);
+	pr_info("MX4DBG evt=EDMA_RESET rc=%d\n", ret);
 
 	return ret;
 }
@@ -4418,10 +4424,13 @@ static int edma_irq_index(unsigned int queue, unsigned int which)
  */
 int qca_edma_cpu_queues_to_host(struct net_device *conduit)
 {
-	if (!conduit || conduit->netdev_ops != &edma_netdev_ops)
+	if (!conduit || conduit->netdev_ops != &edma_netdev_ops) {
+		pr_info("MX4DBG evt=EDMA_CPU_HOST result=fail rc=%d\n", -EINVAL);
 		return -EINVAL;
+	}
 
 	edma_qid2rid_fw_set(netdev_priv(conduit), -1);
+	pr_info("MX4DBG evt=EDMA_CPU_HOST result=ok\n");
 
 	return 0;
 }
@@ -4447,6 +4456,7 @@ int qca_edma_cpu_queues_to_ring(struct net_device *conduit, unsigned int ring)
 	ret = regmap_read_poll_timeout(priv->regmap, EDMA_REG_RXDESC_CTRL(ring),
 				       val, val & EDMA_RXDESC_RX_EN,
 				       100, 5 * USEC_PER_SEC);
+	pr_info("MX4DBG evt=EDMA_CPU_RING ring=%u rc=%d\n", ring, ret);
 	if (ret)
 		return ret;
 
@@ -4493,6 +4503,7 @@ int qca_edma_fw_release(struct net_device *conduit)
 	for (i = 0; i <= soc->txdesc_ring - priv->max_queues; i++)
 		regmap_write(priv->regmap, EDMA_REG_TXDESC_CTRL(i), 0);
 	priv->fw_claimed = false;
+	pr_info("MX4DBG evt=EDMA_FW_RELEASE result=ok\n");
 
 	return 0;
 }
@@ -4521,6 +4532,7 @@ int qca_edma_fw_claim(struct net_device *conduit)
 	priv = netdev_priv(conduit);
 	guard(mutex)(&priv->fw_lock);
 	priv->fw_claimed = true;
+	pr_info("MX4DBG evt=EDMA_FW_CLAIM result=ok\n");
 
 	return 0;
 }
@@ -5036,6 +5048,7 @@ static int edma_probe(struct platform_device *pdev)
 	edma_set_xps(priv);
 
 	platform_set_drvdata(pdev, priv);
+	pr_info("MX4DBG evt=EDMA_PROBE result=ok queues=%u\n", nq);
 
 	return 0;
 
@@ -5050,6 +5063,7 @@ err_page_pool:
 	for (i = 0; i < nq; i++)
 		pools[i] = priv->q[i].page_pool;
 	edma_page_pools_destroy(pools, nq);
+	pr_info("MX4DBG evt=EDMA_PROBE result=fail rc=%d\n", ret);
 	return ret;
 }
 

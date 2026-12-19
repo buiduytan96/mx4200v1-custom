@@ -242,6 +242,8 @@ int nss_wifi_soc_register(const struct nss_wifi_soc *desc)
 	soc->pdevs = 0;
 	memset(soc->radio_if, 0xff, sizeof(soc->radio_if));
 	soc->used = true;
+	pr_info("MX4DBG evt=NSS_WIFI_SOC_REG id=%d radios=%u\n",
+		i, desc->num_pdevs);
 
 	return i;
 }
@@ -356,6 +358,8 @@ int nss_wifi_pdev_register(int id, const struct nss_wifi_pdev *pdev)
 
 	soc->pdev[soc->pdevs++] = *pdev;
 
+	pr_info("MX4DBG evt=NSS_WIFI_PDEV_REG id=%d radio_id=%u count=%u\n",
+		id, pdev->radio_id, soc->pdevs);
 	pr_info("nss-wifi-drv: radio %u rxdma id %u base %#x x%u hw %#x/%#x swdesc %u\n",
 		pdev->radio_id, pdev->rxdma.id, pdev->rxdma.base,
 		pdev->rxdma.num_entries, pdev->rxdma.hwreg[0],
@@ -402,6 +406,7 @@ bool nss_wifili_reset(struct nss_core *core, bool started)
 		soc->desc.reset(soc->desc.priv, stop);
 		reset = true;
 	}
+	pr_info("MX4DBG evt=NSS_WIFI_RESET started=%d reset=%d\n", started, reset);
 
 	return reset;
 }
@@ -1165,6 +1170,8 @@ int nss_wifi_vdev_register(int id, struct net_device *dev, u8 radio,
 
 	dev_info(core->dev, "vdev %u on radio %u is interface %d, encap %u decap %u\n",
 		 vdev_id, radio, if_num, encap, decap);
+	pr_info("MX4DBG evt=NSS_VDEV_REG radio=%u if_num=%d ap=%u\n",
+		radio, if_num, ap ? 1 : 0);
 
 	if (ap)
 		nss_me_enable(core, if_num);
@@ -2551,6 +2558,8 @@ static int nss_wifili_soc_start(struct nss_core *core,
 	if (!m)
 		return -ENOMEM;
 
+	pr_info("MX4DBG evt=NSS_WIFI_SOC_START ifnum=%u radios=%u first=%d\n",
+		ifnum, soc->pdevs, first ? 1 : 0);
 	/* The transmit descriptors are the firmware's to carve up and the
 	 * host's to provide, so they are not part of what the WLAN driver
 	 * describes.
@@ -2700,6 +2709,8 @@ static int nss_wifili_soc_start(struct nss_core *core,
 				    sizeof(m->msg.init));
 	seq_printf(s, "%-14s rc %d response %u error %u\n", "soc init:", ret,
 		   m->cm.response, m->cm.error);
+	pr_info("MX4DBG evt=NSS_WIFI_SOC_INIT ifnum=%u rc=%d response=%u error=%u\n",
+		ifnum, ret, m->cm.response, m->cm.error);
 	if (ret)
 		goto out;
 	inited = true;
@@ -2730,9 +2741,13 @@ static int nss_wifili_soc_start(struct nss_core *core,
 		seq_printf(s, "radio %u node:  if_num %d\n",
 			   soc->pdev[i].radio_id, if_num);
 		if (if_num < 0) {
+			pr_info("MX4DBG evt=NSS_WIFI_RADIO_NODE radio_id=%u result=fail rc=%d\n",
+				soc->pdev[i].radio_id, if_num);
 			ret = if_num;
 			goto out;
 		}
+		pr_info("MX4DBG evt=NSS_WIFI_RADIO_NODE radio_id=%u if_num=%d result=ok\n",
+			soc->pdev[i].radio_id, if_num);
 
 		memset(m, 0, sizeof(*m));
 		m->cm.interface = ifnum;
@@ -2749,6 +2764,8 @@ static int nss_wifili_soc_start(struct nss_core *core,
 		seq_printf(s, "radio %u init:  rc %d response %u error %u\n",
 			   soc->pdev[i].radio_id, ret, m->cm.response,
 			   m->cm.error);
+		pr_info("MX4DBG evt=NSS_WIFI_RADIO_INIT radio_id=%u rc=%d response=%u error=%u\n",
+			soc->pdev[i].radio_id, ret, m->cm.response, m->cm.error);
 		if (ret)
 			goto out;
 
@@ -2786,6 +2803,8 @@ static int nss_wifili_soc_start(struct nss_core *core,
 	ret = nss_msg_send(core, m, offsetof(struct nss_wifili_msg, msg));
 	seq_printf(s, "%-14s rc %d response %u error %u\n", "start:", ret,
 		   m->cm.response, m->cm.error);
+	pr_info("MX4DBG evt=NSS_WIFI_START rc=%d response=%u error=%u\n",
+		ret, m->cm.response, m->cm.error);
 	if (!ret) {
 		soc->started = true;
 		core->wifili_started = true;
@@ -2822,6 +2841,8 @@ static int nss_wifili_soc_start(struct nss_core *core,
 		ret = 0;
 	}
 out:
+	if (!soc->started)
+		pr_info("MX4DBG evt=NSS_WIFI_SOC_FAIL rc=%d\n", ret);
 	/* Nothing the firmware has been given rings for is left half
 	 * started: it is told to let them go, as on a reset.
 	 */

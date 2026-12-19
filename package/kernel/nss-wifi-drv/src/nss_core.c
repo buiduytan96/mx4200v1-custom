@@ -444,10 +444,13 @@ static void nss_edma_settle(struct nss_core *core)
 		ret = conduit->ethtool_ops->reset ?
 		      conduit->ethtool_ops->reset(conduit, &flags) :
 		      -EOPNOTSUPP;
-		if (ret)
+		if (ret) {
+			pr_info("MX4DBG evt=NSS_EDMA_RESET result=fail rc=%d\n", ret);
 			dev_err(core->dev, "EDMA not reset: %d\n", ret);
-		else
+		} else {
+			pr_info("MX4DBG evt=NSS_EDMA_RESET result=ok\n");
 			core->edma_stale = false;
+		}
 	}
 	mutex_unlock(&core->lock);
 	rtnl_unlock();
@@ -528,6 +531,7 @@ static void nss_core_halt(struct nss_core *core)
 	if (!core->loaded)
 		return;
 
+	pr_info("MX4DBG evt=NSS_HALT\n");
 	qca_ppe_fw_carrier_set(core->conduit, NULL);
 	writel(1, core->nphys + NSS_CORE_RESET_CTRL);
 
@@ -742,6 +746,9 @@ static void nss_pool_configure(struct nss_core *core)
 	dev_info(core->dev, "payload pool %u low %u high %u: %d\n",
 		 be32_to_cpu(p.pool_size), be32_to_cpu(p.low_water),
 		 be32_to_cpu(p.high_water), ret);
+	pr_info("MX4DBG evt=NSS_POOL pool=%u low=%u high=%u rc=%d\n",
+		be32_to_cpu(p.pool_size), be32_to_cpu(p.low_water),
+		be32_to_cpu(p.high_water), ret);
 }
 
 /* Memory the firmware carves its own packet descriptors out of.
@@ -846,8 +853,12 @@ static int nss_pbuf_pool_add(struct nss_core *core, size_t bytes)
 
 	dev_info(core->dev, "packet descriptors: %u pages of %lu lent: %d\n",
 		 core->pbuf_pages, PAGE_SIZE, ret);
+	pr_info("MX4DBG evt=NSS_PBUF pages=%u bytes=%zu rc=%d\n",
+		core->pbuf_pages, bytes, ret);
 out:
 	/* Pages already lent stay lent: they go back when the core halts. */
+	if (ret)
+		pr_info_ratelimited("MX4DBG evt=NSS_PBUF result=fail rc=%d\n", ret);
 	kfree(m);
 
 	return ret;
@@ -861,12 +872,15 @@ out:
 int nss_wifi_pool_set(struct nss_core *core, u32 payloads)
 {
 	struct nss_n2h_wifi_pool wp = {};
+	int ret;
 
 	wp.cm.interface = NSS_INTERFACE_N2H;
 	wp.cm.type = NSS_N2H_WIFI_POOL_BUF_CFG;
 	wp.payloads = cpu_to_be32(payloads);
 
-	return nss_msg_send(core, &wp, sizeof(wp));
+	ret = nss_msg_send(core, &wp, sizeof(wp));
+	pr_info("MX4DBG evt=NSS_WIFI_POOL payloads=%u rc=%d\n", payloads, ret);
+	return ret;
 }
 
 /* The firmware reports its own load for clock scaling about a thousand times
@@ -909,12 +923,14 @@ static int nss_core_boot(struct nss_core *core)
 	int ret;
 
 	lockdep_assert_held(&core->lock);
+	pr_info("MX4DBG evt=NSS_BOOT start\n");
 
 	if (core->loaded)
 		return -EBUSY;
 
 	/* Callers run nss_edma_settle() first. */
 	if (core->edma_stale) {
+		pr_info("MX4DBG evt=NSS_BOOT result=fail reason=edma_stale\n");
 		dev_err(core->dev, "EDMA not reset since a core last ran\n");
 		return -EAGAIN;
 	}
@@ -924,8 +940,11 @@ static int nss_core_boot(struct nss_core *core)
 	 * it. The claim holds until the halt.
 	 */
 	ret = qca_edma_fw_claim(core->conduit);
-	if (ret)
+	if (ret) {
+		pr_info("MX4DBG evt=NSS_EDMA_CLAIM result=fail rc=%d\n", ret);
 		return ret;
+	}
+	pr_info("MX4DBG evt=NSS_EDMA_CLAIM result=ok\n");
 
 	ret = nss_clocks_enable(core);
 	if (ret)
@@ -962,6 +981,8 @@ static int nss_core_boot(struct nss_core *core)
 
 	if (!wait_for_completion_timeout(&core->booted,
 					 msecs_to_jiffies(NSS_BOOT_TIMEOUT_MS))) {
+		pr_info("MX4DBG evt=NSS_BOOT_TIMEOUT timeout_ms=%u\n",
+			NSS_BOOT_TIMEOUT_MS);
 		dev_err(core->dev, "core %u did not answer in %u ms\n",
 			core->id, NSS_BOOT_TIMEOUT_MS);
 		nss_log_dump(core, "boot timeout");
@@ -975,14 +996,17 @@ static int nss_core_boot(struct nss_core *core)
 	 * the host everything it receives.
 	 */
 	ret = qca_edma_cpu_queues_to_ring(core->conduit, 0);
+	pr_info("MX4DBG evt=NSS_REMAP ring=0 rc=%d\n", ret);
 	if (ret)
 		dev_err(core->dev, "CPU queues not moved to ring 0: %d\n", ret);
 
 	ret = qca_ppe_fw_booted(core->conduit);
+	pr_info("MX4DBG evt=NSS_PPE_RESTORE rc=%d\n", ret);
 	if (ret)
 		dev_err(core->dev, "PPE tables not restored: %d\n", ret);
 
 	ret = qca_ppe_fw_carrier_set(core->conduit, nss_flow_takes);
+	pr_info("MX4DBG evt=NSS_PPE_STEERING enabled=1 rc=%d\n", ret);
 	if (ret)
 		dev_err(core->dev, "flows not steered to the firmware: %d\n", ret);
 
@@ -992,6 +1016,7 @@ static int nss_core_boot(struct nss_core *core)
 	nss_pbuf_pool_add(core, nss_pbuf_bytes);
 	nss_core_stats_off(core);
 	nss_bridge_start(core);
+	pr_info("MX4DBG evt=NSS_BOOT result=ok\n");
 
 	return 0;
 
@@ -1001,6 +1026,7 @@ clk:
 	clk_bulk_disable_unprepare(NSS_CLK_OWN, &core->clks[NSS_CLK_FABRIC]);
 release:
 	qca_edma_fw_release(core->conduit);
+	pr_info("MX4DBG evt=NSS_BOOT result=fail rc=%d\n", ret);
 
 	return ret;
 }
@@ -1024,6 +1050,7 @@ void nss_core_stop(struct nss_core *core)
  */
 void nss_core_fault(struct nss_core *core)
 {
+	pr_info_ratelimited("MX4DBG evt=NSS_FAULT\n");
 	core->running = false;
 	qca_edma_cpu_queues_to_host(core->conduit);
 	core->faulted = true;
@@ -1054,6 +1081,8 @@ static void nss_core_restart(struct work_struct *work)
 			core->fault_window = jiffies + NSS_FAULT_WINDOW;
 		}
 		if (++core->faults > NSS_FAULTS_MAX) {
+			pr_info_ratelimited("MX4DBG evt=NSS_FAULT_LIMIT faults=%u\n",
+				core->faults);
 			dev_err(core->dev, "core %u faulted %u times; leaving it halted\n",
 				core->id, core->faults);
 			WRITE_ONCE(core->up, false);
@@ -1430,6 +1459,7 @@ static int nss_probe(struct platform_device *pdev)
 	struct resource *res;
 	int ret;
 
+	pr_info("MX4DBG evt=NSS_PROBE start\n");
 	core = devm_kzalloc(dev, struct_size(core, clks, NSS_CLK_COUNT),
 			    GFP_KERNEL);
 	if (!core)
@@ -1568,6 +1598,7 @@ static int nss_probe(struct platform_device *pdev)
 	debugfs_create_file("redir", 0400, core->debugfs, core,
 			    &nss_redir_fops);
 
+	pr_info("MX4DBG evt=NSS_PROBE result=ok\n");
 	return 0;
 }
 

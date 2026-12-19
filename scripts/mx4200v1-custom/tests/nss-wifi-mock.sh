@@ -15,9 +15,16 @@ export NSS_WIFI_PENDING="$tmp/etc/nss-wifi.pending"
 export MOCK_LOG="$tmp/log"
 export MOCK_DMESG_FILE="$tmp/dmesg"
 export MOCK_SLEEP_LOG="$tmp/sleep.log"
+export MX4DBG_LIB="$ROOT/custom-rootfs/lib/mx4dbg.sh"
+export MX4DBG_DEV_LOG="$tmp/no-socket"
+export MX4DBG_DEV_KMSG="$tmp/kmsg.log"
+export MX4DBG_DEV_CONSOLE="$tmp/console.log"
+export MX4DBG_PROC=/proc
+export MOCK_LOGGER_MODE=ok
 
 cat > "$tmp/bin/logger" <<'EOF'
 #!/bin/sh
+[ "${MOCK_LOGGER_MODE:-ok}" = fail ] && exit 1
 msg="$*"
 if [ ! -t 0 ]; then
 	line=""
@@ -65,7 +72,10 @@ expect_grep() { grep -qE "$1" "$2" && ok "$3" || bad "$3 (log: $(tr '\n' ' ' < "
 expect_no_grep() { ! grep -qE "$1" "$2" && ok "$3" || bad "$3 (log: $(tr '\n' ' ' < "$2"))"; }
 
 setup_tree() {
+	export NSS_WIFI_PENDING="$tmp/etc/nss-wifi.pending"
 	rm -rf "$NSS_WIFI_SYSFS" "$NSS_WIFI_PROCFS" "$tmp/etc" "$MOCK_LOG" "$MOCK_SLEEP_LOG"
+	: > "$MX4DBG_DEV_KMSG"; : > "$MX4DBG_DEV_CONSOLE"
+	export MOCK_LOGGER_MODE=ok
 	mkdir -p "$NSS_WIFI_SYSFS/kernel/debug/test.nss"
 	mkdir -p "$NSS_WIFI_SYSFS/module/nss_wifi_drv/parameters"
 	mkdir -p "$NSS_WIFI_SYSFS/module/ath11k/parameters"
@@ -80,7 +90,6 @@ setup_tree() {
 	: > "$MOCK_DMESG_FILE"
 	: > "$MOCK_LOG"
 	: > "$MOCK_SLEEP_LOG"
-	export NSS_WIFI_PENDING="$tmp/etc/nss-wifi.pending"
 }
 
 run_start() {
@@ -99,6 +108,10 @@ expect_eq "$rc" 0 "timeout start_service returns safely"
 expect_grep "radios not ready|not booting NSS core|readiness" "$MOCK_LOG" "timeout logs readiness failure"
 expect_grep "^sync$" "$MOCK_LOG" "marker creation is synced"
 expect_no_grep "bring-up survived" "$MOCK_LOG" "timeout does not pretend bring-up survived"
+expect_grep "evt=WIFI_MARKER marker=1" "$MX4DBG_DEV_KMSG" "debug marker event"
+expect_grep "evt=WIFI_MOD module=nss-wifi-drv result=ok" "$MX4DBG_DEV_KMSG" "debug module event"
+expect_grep "evt=WIFI_TIMEOUT .*marker=1 action=skip_boot" "$MX4DBG_DEV_KMSG" "debug timeout event"
+expect_no_grep "evt=WIFI_CORE result=up" "$MX4DBG_DEV_KMSG" "timeout no debug core up"
 
 echo "== ready path: boot core after marker and radios ready =="
 setup_tree
@@ -109,6 +122,9 @@ expect_eq "$rc" 0 "ready start_service returns 0"
 expect_eq "$(cat "$boot_file" 2>/dev/null)" 1 "ready writes core boot=1"
 expect_grep "wifili_start_marker" "$MOCK_LOG" "ready reads wifili_start and logs it"
 expect_no_grep "radios not ready|not booting NSS core" "$MOCK_LOG" "ready path has no timeout error"
+expect_grep "evt=WIFI_READY .*radios=1 qcn=0" "$MX4DBG_DEV_KMSG" "debug radio ready event"
+expect_grep "evt=WIFI_CORE result=boot_requested" "$MX4DBG_DEV_KMSG" "debug core boot event"
+expect_grep "evt=WIFI_CORE result=up" "$MX4DBG_DEV_KMSG" "debug core up event"
 sync_line=$(grep -n '^sync$' "$MOCK_LOG" | head -1 | cut -d: -f1)
 mod_line=$(grep -n '^modprobe: nss-wifi-drv' "$MOCK_LOG" | head -1 | cut -d: -f1)
 [ -n "$sync_line" ] && [ -n "$mod_line" ] && [ "$sync_line" -lt "$mod_line" ] &&
@@ -125,9 +141,30 @@ expect_no_grep "^modprobe: nss-wifi-drv" "$MOCK_LOG" "marker failure does not lo
 expect_grep "^modprobe: ath11k$" "$MOCK_LOG" "marker failure falls back to host wifi modules"
 expect_grep "cannot create|protection marker" "$MOCK_LOG" "marker failure logs reason"
 expect_no_grep "^sync$" "$MOCK_LOG" "marker failure does not sync a false marker"
+expect_grep "evt=WIFI_FALLBACK reason=marker_create_fail marker=0" "$MX4DBG_DEV_KMSG" "debug marker failure event"
+
+echo "== logger failure/missing does not change start_service exit =="
+setup_tree
+export MOCK_LOGGER_MODE=fail
+: > "$MOCK_DMESG_FILE"
+run_start; rc=$?
+expect_eq "$rc" 0 "timeout with failing logger returns safely"
+[ ! -e "$boot_file" ] && ok "failing logger timeout no core boot" || bad "failing logger booted core"
+expect_grep "evt=WIFI_TIMEOUT" "$MX4DBG_DEV_KMSG" "failing logger debug event via kmsg"
+
+setup_tree
+export MOCK_LOGGER_MODE=ok
+mv "$tmp/bin/logger" "$tmp/bin/logger.hidden"
+mkdir -p "$NSS_WIFI_SYSFS/bus/platform/drivers/ath11k/dev1/ieee80211/phy0"
+echo "[ 1.000000] nss-wifi-drv: radio0 ready" > "$MOCK_DMESG_FILE"
+run_start 2>/dev/null; rc=$?
+mv "$tmp/bin/logger.hidden" "$tmp/bin/logger"
+expect_eq "$rc" 0 "missing logger ready path returns 0"
+expect_eq "$(cat "$boot_file" 2>/dev/null)" 1 "missing logger ready still boots core"
+expect_grep "evt=WIFI_CORE result=up" "$MX4DBG_DEV_KMSG" "missing logger debug event via kmsg"
 
 if (( failures > 0 )); then
 	echo "NSS-WIFI MOCK FAILED: $failures failure(s)" >&2
 	exit 1
 fi
-echo "NSS-WIFI MOCK OK: timeout keeps marker and skips core boot; ready boots after marker; marker failure stays safe"
+echo "NSS-WIFI MOCK OK: timeout keeps marker and skips core boot; ready boots after marker; marker failure/logger loss stays safe"

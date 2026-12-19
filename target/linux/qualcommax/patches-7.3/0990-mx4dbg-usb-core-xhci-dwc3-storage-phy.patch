@@ -1,0 +1,211 @@
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -719,6 +719,8 @@
+ 	device_init_wakeup(&pdev->dev, wakeup_source);
+ 
+ 	qcom->is_suspended = false;
++	pr_info("MX4DBG evt=USB_GLUE_PROBE result=ok mode=%s\n",
++		qcom->mode == USB_DR_MODE_HOST ? "host" : "other");
+ 
+ 	return 0;
+ 
+@@ -726,6 +728,7 @@
+ 	dwc3_core_remove(&qcom->dwc);
+ clk_disable:
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++	pr_info("MX4DBG evt=USB_GLUE_PROBE result=fail rc=%d\n", ret);
+ 
+ 	return ret;
+ }
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2472,7 +2472,15 @@
+ 	probe_data.res = res;
+ 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
+ 
+-	return dwc3_core_probe(&probe_data);
++	{
++		int ret = dwc3_core_probe(&probe_data);
++
++		if (ret)
++			pr_info("MX4DBG evt=USB_DWC3_PROBE result=fail rc=%d\n", ret);
++		else
++			pr_info("MX4DBG evt=USB_DWC3_PROBE result=ok\n");
++		return ret;
++	}
+ }
+ 
+ void dwc3_core_remove(struct dwc3 *dwc)
+--- a/drivers/usb/dwc3/host.c
++++ b/drivers/usb/dwc3/host.c
+@@ -216,8 +216,10 @@
+ 		device_init_wakeup(&xhci->dev, true);
+ 	}
+ 
++	pr_info("MX4DBG evt=USB_DWC3_HOST result=ok\n");
+ 	return 0;
+ err:
++	pr_info("MX4DBG evt=USB_DWC3_HOST result=fail rc=%d\n", ret);
+ 	platform_device_put(xhci);
+ 	dwc->xhci = NULL;
+ 	return ret;
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -360,6 +360,7 @@
+ 	 * runtime pm using power/control in sysfs.
+ 	 */
+ 	pm_runtime_forbid(&pdev->dev);
++	pr_info("MX4DBG evt=USB_XHCI_PROBE result=ok\n");
+ 
+ 	return 0;
+ 
+@@ -388,6 +389,7 @@
+ disable_runtime:
+ 	pm_runtime_put_noidle(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
++	pr_info("MX4DBG evt=USB_XHCI_PROBE result=fail rc=%d\n", ret);
+ 
+ 	return ret;
+ }
+--- a/drivers/usb/host/xhci-hub.c
++++ b/drivers/usb/host/xhci-hub.c
+@@ -802,6 +802,8 @@
+ 	temp &= ~PORT_PLS_MASK;
+ 	temp |= PORT_LINK_STROBE | link_state;
+ 	xhci_portsc_writel(port, temp);
++	pr_info_ratelimited("MX4DBG evt=USB_XHCI_LINK_STATE state=%u\n",
++			    link_state);
+ 
+ 	xhci_dbg(xhci, "Set port %d-%d link state, portsc: 0x%x, write 0x%x",
+ 		 port->rhub->hcd->self.busnum, port->hcd_portnum + 1,
+@@ -1474,6 +1476,7 @@
+ 		case USB_PORT_FEAT_RESET:
+ 			portsc |= PORT_RESET;
+ 			xhci_portsc_writel(port, portsc);
++			pr_info_ratelimited("MX4DBG evt=USB_XHCI_PORT_RESET req=1\n");
+ 
+ 			portsc = xhci_portsc_readl(port);
+ 			xhci_dbg(xhci, "set port reset, actual port %d-%d status  = 0x%x\n",
+--- a/drivers/usb/core/hub.c
++++ b/drivers/usb/core/hub.c
+@@ -4997,6 +4997,12 @@
+ 	}
+ 
+ 	speed = usb_speed_string(udev->speed);
++	pr_info_ratelimited("MX4DBG evt=USB_SPEED speed=%s mbps=%u\n", speed,
++			    udev->speed == USB_SPEED_SUPER_PLUS ? 10000 :
++			    udev->speed == USB_SPEED_SUPER ? 5000 :
++			    udev->speed == USB_SPEED_HIGH ? 480 :
++			    udev->speed == USB_SPEED_FULL ? 12 :
++			    udev->speed == USB_SPEED_LOW ? 2 : 0);
+ 
+ 	/*
+ 	 * The controller driver may be NULL if the controller device
+@@ -5048,6 +5054,9 @@
+ 	do_new_scheme = use_new_scheme(udev, retry_counter, port_dev);
+ 
+ 	for (retries = 0; retries < GET_DESCRIPTOR_TRIES; (++retries, msleep(100))) {
++		if (retries)
++			pr_info_ratelimited("MX4DBG evt=USB_PORT_RETRY attempt=%d\n",
++					    retries);
+ 		if (hub_port_stop_enumerate(hub, port1, retries)) {
+ 			retval = -ENODEV;
+ 			break;
+@@ -5238,6 +5247,7 @@
+ 	hub_set_initial_usb2_lpm_policy(udev);
+ fail:
+ 	if (retval) {
++		pr_info_ratelimited("MX4DBG evt=USB_PORT_FAIL rc=%d\n", retval);
+ 		hub_port_disable(hub, port1, 0);
+ 		update_devnum(udev, devnum);	/* for disconnect processing */
+ 	}
+--- a/drivers/usb/storage/uas.c
++++ b/drivers/usb/storage/uas.c
+@@ -1059,6 +1059,8 @@
+ 
+ 	/* Submit the delayed_work for SCSI-device scanning */
+ 	schedule_work(&devinfo->scan_work);
++	pr_info("MX4DBG evt=USB_STORAGE driver=uas result=ok speed=%s\n",
++		usb_speed_string(udev->speed));
+ 
+ 	return result;
+ 
+@@ -1066,6 +1068,8 @@
+ 	uas_free_streams(devinfo);
+ 	usb_set_intfdata(intf, NULL);
+ set_alt0:
++	pr_info_ratelimited("MX4DBG evt=USB_STORAGE driver=uas result=fail rc=%d\n",
++			    result);
+ 	usb_set_interface(udev, intf->altsetting[0].desc.bInterfaceNumber, 0);
+ 	if (shost)
+ 		scsi_host_put(shost);
+@@ -1217,6 +1221,7 @@
+ 	struct uas_dev_info *devinfo = (struct uas_dev_info *)shost->hostdata;
+ 	unsigned long flags;
+ 
++	pr_info_ratelimited("MX4DBG evt=USB_STORAGE driver=uas result=unbind\n");
+ 	spin_lock_irqsave(&devinfo->lock, flags);
+ 	devinfo->resetting = 1;
+ 	spin_unlock_irqrestore(&devinfo->lock, flags);
+--- a/drivers/usb/storage/usb.c
++++ b/drivers/usb/storage/usb.c
+@@ -1026,6 +1026,8 @@
+ 	int result;
+ 
+ 	dev_info(&intf->dev, "USB Mass Storage device detected\n");
++	pr_info("MX4DBG evt=USB_STORAGE driver=usb-storage result=probe speed=%s\n",
++		usb_speed_string(interface_to_usbdev(intf)->speed));
+ 
+ 	/*
+ 	 * Ask the SCSI layer to allocate a host structure, with extra
+@@ -1166,12 +1168,16 @@
+ 		dev_dbg(dev, "waiting for device to settle before scanning\n");
+ 	queue_delayed_work(system_freezable_wq, &us->scan_dwork,
+ 			msecs_to_jiffies(delay_use));
++	pr_info("MX4DBG evt=USB_STORAGE driver=usb-storage result=ok speed=%s\n",
++		usb_speed_string(us->pusb_dev->speed));
+ 	return 0;
+ 
+ 	/* We come here if there are any problems */
+ HostAddErr:
+ 	usb_autopm_put_interface_no_suspend(us->pusb_intf);
+ BadDevice:
++	pr_info_ratelimited("MX4DBG evt=USB_STORAGE driver=usb-storage result=fail rc=%d\n",
++			    result);
+ 	usb_stor_dbg(us, "storage_probe() failed\n");
+ 	release_everything(us);
+ 	return result;
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
+@@ -2457,12 +2457,14 @@
+ 	of_node_put(np);
+ 
+ 	pm_runtime_put(dev);
++	pr_info("MX4DBG evt=USB_PHY_QMP result=ok\n");
+ 
+ 	return 0;
+ 
+ err_pm_put:
+ 	pm_runtime_put_noidle(dev);
+ err_node_put:
++	pr_info("MX4DBG evt=USB_PHY_QMP result=fail rc=%d\n", ret);
+ 	of_node_put(np);
+ 	return ret;
+ }
+--- a/drivers/phy/qualcomm/phy-qcom-qusb2.c
++++ b/drivers/phy/qualcomm/phy-qcom-qusb2.c
+@@ -1130,8 +1130,13 @@
+ 	phy_set_drvdata(generic_phy, qphy);
+ 
+ 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	ret = PTR_ERR_OR_ZERO(phy_provider);
++	if (ret)
++		pr_info("MX4DBG evt=USB_PHY_QUSB2 result=fail rc=%d\n", ret);
++	else
++		pr_info("MX4DBG evt=USB_PHY_QUSB2 result=ok\n");
+ 
+-	return PTR_ERR_OR_ZERO(phy_provider);
++	return ret;
+ }
+ 
+ static struct platform_driver qusb2_phy_driver = {

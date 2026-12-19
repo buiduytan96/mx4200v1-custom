@@ -615,8 +615,10 @@ static int nss_refill(struct nss_core *core, int budget)
 		 * flight would pin the whole page it came from.
 		 */
 		skb = alloc_skb(size, GFP_ATOMIC);
-		if (!skb)
+		if (!skb) {
+			pr_info_ratelimited("MX4DBG evt=NSS_REFILL_FAIL reason=alloc_skb\n");
 			break;
+		}
 
 		dma = dma_map_single(core->dev, skb->head, size,
 				     DMA_FROM_DEVICE);
@@ -629,6 +631,7 @@ static int nss_refill(struct nss_core *core, int budget)
 
 		ret = nss_lent_take(core, skb);
 		if (ret < 0) {
+			pr_info_ratelimited("MX4DBG evt=NSS_REFILL_FAIL reason=lent_take rc=%d\n", ret);
 			dma_unmap_single(core->dev, dma, size, DMA_FROM_DEVICE);
 			kfree_skb(skb);
 			break;
@@ -940,9 +943,11 @@ int nss_rings_start(struct nss_core *core)
 		enable_irq(ctx->irq);
 	}
 
+	pr_info("MX4DBG evt=NSS_RINGS result=ok\n");
 	return 0;
 
 err:
+	pr_info("MX4DBG evt=NSS_RINGS result=fail rc=%d\n", ret);
 	nss_rings_stop(core);
 
 	return ret;

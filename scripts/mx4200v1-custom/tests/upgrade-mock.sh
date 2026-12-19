@@ -15,7 +15,17 @@ export MOCK_WRITE_FAIL=0
 export MOCK_SETENV_CALLS="$tmp/setenv.calls"
 export MOCK_SETENV_CONTENT="$tmp/setenv.content"
 export MOCK_CALL_LOG="$tmp/calls.log"
+export MOCK_LOGGER_LOG="$tmp/logger.log"
+export MX4DBG_DEV_KMSG="$tmp/kmsg.log"
+export MX4DBG_DEV_CONSOLE="$tmp/console.log"
+export MX4DBG_DEV_LOG="$tmp/no-socket"
+export MX4DBG_PROC=/proc
 
+cat > "$tmp/bin/logger" <<'EOF'
+#!/bin/sh
+[ "${MOCK_LOGGER_MODE:-ok}" = fail ] && exit 1
+printf '%s\n' "$*" >> "$MOCK_LOGGER_LOG"
+EOF
 cat > "$tmp/bin/fw_printenv" <<'EOF'
 #!/bin/sh
 var=""
@@ -39,7 +49,7 @@ if [ "${1:-}" = "-s" ]; then
 fi
 exit 1
 EOF
-chmod 0755 "$tmp/bin/fw_printenv" "$tmp/bin/fw_setenv"
+chmod 0755 "$tmp/bin/fw_printenv" "$tmp/bin/fw_setenv" "$tmp/bin/logger"
 export PATH="$tmp/bin:$PATH"
 
 # shellcheck disable=SC1090
@@ -83,7 +93,8 @@ write_env() {
 reset_case() {
 	rm -f "$MOCK_SETENV_CALLS" "$MOCK_SETENV_CONTENT" "$MOCK_CALL_LOG"
 	rm -f "$TMPDIR"/fw_env_upgrade.* 2>/dev/null || true
-	unset CI_UBIPART CI_KERNPART UPGRADE_OPT_USE_CURR_PART MOCK_READ_FAIL_VAR MOCK_WRITE_FAIL MOCK_BOARD
+	: > "$MOCK_LOGGER_LOG"; : > "$MX4DBG_DEV_KMSG"; : > "$MX4DBG_DEV_CONSOLE"
+	unset CI_UBIPART CI_KERNPART UPGRADE_OPT_USE_CURR_PART MOCK_READ_FAIL_VAR MOCK_WRITE_FAIL MOCK_BOARD MOCK_LOGGER_MODE
 	export MOCK_WRITE_FAIL=0
 }
 
@@ -222,8 +233,42 @@ expect_zero "$rc" "mx4200v1 success exits 0"
 	ok "mx4200v1 calls remove_oem then nand in order" ||
 	bad "mx4200v1 call order: $(cat "$MOCK_CALL_LOG")"
 
+echo "== debug events, logger failure/missing, console/kmsg, no env leak =="
+reset_case
+write_env "boot_part 1" "boot_part_ready 3" "auto_recovery yes" "MOCK_UBOOT_SECRET=do-not-log"
+export MOCK_SECRET_ENV="MOCK_SECRET_ENV_DO_NOT_LOG"
+linksys_mx_pre_upgrade image.bin; rc=$?
+expect_zero "$rc" "debug event pre_upgrade succeeds"
+grep -q "evt=UPG_PRE.*slot=1" "$MOCK_LOGGER_LOG" && ok "UPG_PRE logged" || bad "UPG_PRE missing"
+grep -q "evt=UPG_ENV.*result=updated" "$MOCK_LOGGER_LOG" && ok "UPG_ENV logged" || bad "UPG_ENV missing"
+grep -q "evt=UPG_PRE.*slot=1" "$MX4DBG_DEV_KMSG" && ok "UPG_PRE on kmsg" || bad "UPG_PRE kmsg missing"
+grep -q "evt=UPG_PRE.*slot=1" "$MX4DBG_DEV_CONSOLE" && ok "UPG_PRE on console" || bad "UPG_PRE console missing"
+! grep -q "MOCK_UBOOT_SECRET\|MOCK_SECRET_ENV" "$MOCK_LOGGER_LOG" "$MX4DBG_DEV_KMSG" "$MX4DBG_DEV_CONSOLE" &&
+	ok "no full env/secret leaked" || bad "mock secret leaked in logs"
+
+reset_case
+write_env "boot_part 1" "boot_part_ready 3" "auto_recovery yes"
+export MOCK_LOGGER_MODE=fail
+platform_do_upgrade image.bin; rc=$?
+expect_zero "$rc" "logger failure does not change caller exit"
+grep -q "evt=UPG_NAND.*part=squashfs" "$MX4DBG_DEV_KMSG" && ok "logger failure falls back to kmsg" || bad "kmsg missing on logger fail"
+grep -q "evt=UPG_NAND.*part=squashfs" "$MX4DBG_DEV_CONSOLE" && ok "UPG_NAND on console before handoff" || bad "console handoff missing"
+
+reset_case
+write_env "boot_part 3" "boot_part_ready 3" "auto_recovery yes"
+FAKE_LOGGER=none logs_missing=1
+# remove logger command from PATH for this check by using an empty PATH dir first is not enough;
+# temporarily hide the mock logger and rely on kmsg/console fallback.
+mv "$tmp/bin/logger" "$tmp/bin/logger.hidden"
+platform_do_upgrade image.bin; rc=$?
+mv "$tmp/bin/logger.hidden" "$tmp/bin/logger"
+expect_nonzero "$rc" "missing logger preserves failure exit"
+expect_no_calls "missing logger caller still stops"
+grep -q "evt=UPG_FAIL.*stage=boot_part_invalid" "$MX4DBG_DEV_KMSG" && ok "missing logger kmsg diagnostic" || bad "missing logger kmsg missing"
+grep -q "evt=UPG_FAIL.*stage=boot_part_invalid" "$MX4DBG_DEV_CONSOLE" && ok "missing logger console diagnostic" || bad "missing logger console missing"
+
 if (( failures > 0 )); then
 	echo "UPGRADE MOCK FAILED: $failures failure(s)" >&2
 	exit 1
 fi
-echo "UPGRADE MOCK OK: slots, preserve-slot, invalid/read/write/mktemp errors, stale file, caller stop"
+echo "UPGRADE MOCK OK: slots, preserve-slot, invalid/read/write/mktemp errors, stale file, caller stop, debug logger fallback"

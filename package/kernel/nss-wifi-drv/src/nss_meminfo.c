@@ -361,6 +361,10 @@ int nss_meminfo_init(struct nss_core *core)
 
 out:
 	iounmap(map);
+	if (!ret)
+		pr_info("MX4DBG evt=NSS_MEMINFO result=ok\n");
+	else
+		pr_info_ratelimited("MX4DBG evt=NSS_MEMINFO result=fail rc=%d\n", ret);
 
 	return ret;
 }

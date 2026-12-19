@@ -25,6 +25,12 @@ PENDING="${NSS_WIFI_PENDING:-/etc/nss-wifi.pending}"
 # Paths are overridable only for offline tests; production uses /sys and /proc.
 SYSFS="${NSS_WIFI_SYSFS:-/sys}"
 PROCFS="${NSS_WIFI_PROCFS:-/proc}"
+# Debug-only MX4DBG logger; absent helper or logger failure is a no-op.
+MX4DBG_LIB="${MX4DBG_LIB:-/lib/mx4dbg.sh}"
+[ -r "$MX4DBG_LIB" ] && . "$MX4DBG_LIB"
+if ! command -v mx4dbg >/dev/null 2>&1; then
+	mx4dbg() { :; }
+fi
 
 wifi_load_host() {
 	modprobe ath11k 2>/dev/null
@@ -36,11 +42,13 @@ start_service() {
 	local dev dir fw i param qcn ready want
 
 	[ "$(uci -q get nss-wifi.general.offload)" = "1" ] || {
+		mx4dbg WIFI_OFFLOAD "offload=0 action=host" || true
 		wifi_load_host
 		return 0
 	}
 
 	[ -e "$PENDING" ] && {
+		mx4dbg WIFI_SKIP "reason=marker marker=1" || true
 		logger -t nss-wifi "offload skipped: $(cat "$PENDING"); rm $PENDING to try again"
 		wifi_load_host
 		return 0
@@ -50,6 +58,7 @@ start_service() {
 	# them; elsewhere none would ever hand its rings over and the wait
 	# below would only delay the boot.
 	grep -qsE 'qcom,ipq(8074|6018)-wifi' ${PROCFS}/device-tree/soc*/wifi@*/compatible || {
+		mx4dbg WIFI_SKIP "reason=no_dt_match marker=0" || true
 		wifi_load_host
 		return 0
 	}
@@ -59,28 +68,37 @@ start_service() {
 	# costs one boot, not every boot after it. If the marker cannot be
 	# created, stay on the host path and do not boot the NSS core.
 	if ! echo "the last bring-up did not complete" > "$PENDING"; then
+		mx4dbg WIFI_FALLBACK "reason=marker_create_fail marker=0" || true
 		logger -t nss-wifi "cannot create protection marker $PENDING, staying on the host path"
 		wifi_load_host
 		return 0
 	fi
 	if [ ! -e "$PENDING" ]; then
+		mx4dbg WIFI_FALLBACK "reason=marker_missing marker=0" || true
 		logger -t nss-wifi "cannot create protection marker $PENDING, staying on the host path"
 		wifi_load_host
 		return 0
 	fi
 	if ! sync; then
+		mx4dbg WIFI_FALLBACK "reason=marker_sync_fail marker=0" || true
 		logger -t nss-wifi "cannot persist protection marker $PENDING, staying on the host path"
 		rm -f "$PENDING"
 		wifi_load_host
 		return 0
 	fi
+	mx4dbg WIFI_MARKER "marker=1" || true
 
-	modprobe nss-wifi-drv 2>/dev/null
+	if modprobe nss-wifi-drv 2>/dev/null; then
+		mx4dbg WIFI_MOD "module=nss-wifi-drv result=ok" || true
+	else
+		mx4dbg WIFI_MOD "module=nss-wifi-drv result=fail" || true
+	fi
 
 	# The radios are handed over below, so a board whose device tree
 	# describes no NSS core keeps them on the host path instead.
 	dir=$(ls -d ${SYSFS}/kernel/debug/*.nss 2>/dev/null | head -1)
 	[ -n "$dir" ] || {
+		mx4dbg WIFI_FALLBACK "reason=no_core marker=0" || true
 		logger -t nss-wifi "no NSS core to boot, staying on the host path"
 		rm -f "$PENDING"
 		wifi_load_host
@@ -102,6 +120,7 @@ start_service() {
 	# probes one, so they are written between the two modprobes.
 	modprobe ath11k 2>/dev/null
 	if ! echo 1 > "${SYSFS}/module/ath11k/parameters/nss_offload" 2>/dev/null; then
+		mx4dbg WIFI_FALLBACK "reason=no_ath11k_param marker=0" || true
 		logger -t nss-wifi "ath11k has no offload parameter, staying on the host path"
 		rm -f "$PENDING"
 		wifi_load_host
@@ -139,28 +158,35 @@ start_service() {
 		i=$((i + 1))
 	done
 	if [ "$ready" -ne 1 ]; then
+		mx4dbg WIFI_TIMEOUT "radios=${want:-0} qcn=$qcn attempts=$i marker=1 action=skip_boot" || true
 		logger -t nss-wifi "radios not ready after timeout; not booting NSS core (protection marker kept)"
 		return 0
 	fi
+	mx4dbg WIFI_READY "radios=$want qcn=$qcn attempts=$i" || true
 	sleep 3
 
 	[ -e "$PENDING" ] || {
+		mx4dbg WIFI_SKIP "reason=marker_missing_before_boot action=skip_boot" || true
 		logger -t nss-wifi "protection marker missing, not booting NSS core"
 		return 0
 	}
 
 	echo 1 > "$dir/boot" || {
+		mx4dbg WIFI_CORE "result=not_booted" || true
 		echo "the NSS core would not boot" > "$PENDING"
 		logger -t nss-wifi "the NSS core would not boot"
 		return 0
 	}
+	mx4dbg WIFI_CORE "result=boot_requested" || true
 	cat "$dir/wifili_start" | logger -t nss-wifi
 
 	[ "$(cat "$dir/boot")" = "1" ] || {
+		mx4dbg WIFI_CORE "result=not_stayed_up" || true
 		echo "the NSS core did not stay up" > "$PENDING"
 		logger -t nss-wifi "the NSS core did not stay up"
 		return 0
 	}
+	mx4dbg WIFI_CORE "result=up" || true
 
 	# Cleared only once the board has been up long enough to have survived
 	# the bring-up, not when the core reports itself started: a hang
@@ -169,6 +195,7 @@ start_service() {
 	(sleep 120
 	 rm -f "$PENDING"
 	 sync
+	 mx4dbg WIFI_CLEAR "marker=0 survived=1" || true
 	 logger -t nss-wifi "bring-up survived, offload stays on for the next boot") &
 }
 

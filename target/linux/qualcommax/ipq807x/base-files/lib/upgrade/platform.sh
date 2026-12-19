@@ -108,28 +108,57 @@ tplink_do_upgrade() {
 	nand_do_upgrade "$1"
 }
 
+# Debug-only upgrade logging (debug branch): console/kmsg/logger, never changes
+# return status. Overrides exist only so offline tests do not touch real devices.
+mx4dbg_upg() {
+	local evt="$1" up="unknown" line kmsg cons
+	shift 2>/dev/null || true
+	if [ -r "${MX4DBG_PROC:-/proc}/uptime" ]; then
+		read -r up _ < "${MX4DBG_PROC:-/proc}/uptime" 2>/dev/null || true
+	fi
+	[ -n "$up" ] || up="unknown"
+	line="MX4DBG t=$up evt=$evt $*"
+	kmsg="${MX4DBG_DEV_KMSG:-/dev/kmsg}"
+	cons="${MX4DBG_DEV_CONSOLE:-/dev/console}"
+	if command -v logger >/dev/null 2>&1; then
+		logger -t MX4DBG "$line" 2>/dev/null || true
+	fi
+	if [ -w "$kmsg" ]; then
+		printf '%s\n' "$line" >> "$kmsg" 2>/dev/null || true
+	fi
+	if [ -w "$cons" ]; then
+		printf '%s\n' "$line" >> "$cons" 2>/dev/null || true
+	fi
+	return 0
+}
+
 linksys_mx_pre_upgrade() {
 	local boot_part boot_part_ready auto_recovery setenv_script
 
 	boot_part="$(fw_printenv -n boot_part)" || {
+		mx4dbg_upg UPG_FAIL "stage=boot_part_read"
 		echo "failed to read boot_part from U-Boot environment" >&2
 		return 1
 	}
 	case "$boot_part" in
 	1|2) ;;
 	*)
+		mx4dbg_upg UPG_FAIL "stage=boot_part_invalid"
 		echo "invalid boot_part '$boot_part' (expected 1 or 2)" >&2
 		return 1
 		;;
 	esac
 
 	setenv_script="$(umask 077; mktemp "${TMPDIR:-/tmp}/fw_env_upgrade.XXXXXX")" || {
+		mx4dbg_upg UPG_FAIL "stage=mktemp"
 		echo "failed to create U-Boot environment update script" >&2
 		return 1
 	}
 
 	CI_UBIPART="rootfs"
+	use_curr=0
 	if [ -n "${UPGRADE_OPT_USE_CURR_PART:-}" ]; then
+		use_curr=1
 		if [ "$boot_part" = "2" ]; then
 			CI_KERNPART="alt_kernel"
 			CI_UBIPART="alt_rootfs"
@@ -138,6 +167,7 @@ linksys_mx_pre_upgrade() {
 		CI_KERNPART="alt_kernel"
 		CI_UBIPART="alt_rootfs"
 	fi
+	mx4dbg_upg UPG_PRE "slot=$boot_part use_curr=$use_curr target_ubipart=$CI_UBIPART target_kernpart=${CI_KERNPART:-kernel}"
 
 	# Missing optional variables are written below; an unreadable environment
 	# will still fail at fw_setenv and abort without touching flash.
@@ -155,6 +185,7 @@ linksys_mx_pre_upgrade() {
 		[ "$boot_part_ready" = "3" ] || echo "boot_part_ready 3"
 		[ "$auto_recovery" = "yes" ] || echo "auto_recovery yes"
 	} > "$setenv_script" || {
+		mx4dbg_upg UPG_FAIL "stage=env_list_write"
 		echo "failed to write U-Boot environment update list" >&2
 		rm -f "$setenv_script"
 		return 1
@@ -162,12 +193,17 @@ linksys_mx_pre_upgrade() {
 
 	if [ -s "$setenv_script" ]; then
 		if ! fw_setenv -s "$setenv_script"; then
+			mx4dbg_upg UPG_FAIL "stage=fw_setenv"
 			echo "failed to update U-Boot environment" >&2
 			rm -f "$setenv_script"
 			return 1
 		fi
+		mx4dbg_upg UPG_ENV "result=updated target_ubipart=$CI_UBIPART target_kernpart=${CI_KERNPART:-kernel}"
+	else
+		mx4dbg_upg UPG_ENV "result=unchanged target_ubipart=$CI_UBIPART target_kernpart=${CI_KERNPART:-kernel}"
 	fi
 	rm -f "$setenv_script"
+	return 0
 }
 
 platform_check_image() {
@@ -254,15 +290,31 @@ platform_do_upgrade() {
 	linksys,mx4200v1|\
 	linksys,mx4200v2|\
 	linksys,mx4300)
-		linksys_mx_pre_upgrade "$1" || return 1
+		if ! linksys_mx_pre_upgrade "$1"; then
+			mx4dbg_upg UPG_FAIL "stage=pre_upgrade part=squashfs"
+			return 1
+		fi
+		mx4dbg_upg UPG_NAND "part=squashfs action=handoff"
 		remove_oem_ubi_volume squashfs
-		nand_do_upgrade "$1"
+		if ! nand_do_upgrade "$1"; then
+			mx4dbg_upg UPG_FAIL "stage=nand_do_upgrade part=squashfs"
+			return 1
+		fi
+		return 0
 		;;
 	linksys,mx5300|\
 	linksys,mx8500)
-		linksys_mx_pre_upgrade "$1" || return 1
+		if ! linksys_mx_pre_upgrade "$1"; then
+			mx4dbg_upg UPG_FAIL "stage=pre_upgrade part=ubifs"
+			return 1
+		fi
+		mx4dbg_upg UPG_NAND "part=ubifs action=handoff"
 		remove_oem_ubi_volume ubifs
-		nand_do_upgrade "$1"
+		if ! nand_do_upgrade "$1"; then
+			mx4dbg_upg UPG_FAIL "stage=nand_do_upgrade part=ubifs"
+			return 1
+		fi
+		return 0
 		;;
 	prpl,haze|\
 	qnap,301w)

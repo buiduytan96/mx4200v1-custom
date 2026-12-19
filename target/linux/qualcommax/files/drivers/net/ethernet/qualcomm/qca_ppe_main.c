@@ -1078,6 +1078,8 @@ static int qca_ppe_setup(struct dsa_switch *ds)
 	ret = ppe_devlink_setup(ds);
 	if (!ret)
 		schedule_delayed_work(&priv->mib_work, PPE_MIB_FOLD_INTERVAL);
+	pr_info("MX4DBG evt=PPE_SETUP result=%s rc=%d\n",
+		ret ? "fail" : "ok", ret);
 
 	return ret;
 }
@@ -1780,6 +1782,7 @@ static void qca_ppe_mac_link_down(struct phylink_config *config,
 	if (dsa_is_cpu_port(dp->ds, port))
 		return;
 
+	pr_info_ratelimited("MX4DBG evt=PPE_LINK result=down\n");
 	/* Gate the fabric before the MAC is torn down; qca_ppe_mac_link_up()
 	 * turns it back on once the MAC is up. Left on across a flap, the
 	 * fabric dequeues into a MAC that is still being re-clocked and
@@ -1854,6 +1857,8 @@ static void qca_ppe_mac_link_up(struct phylink_config *config,
 	     port < 5)
 		return;
 
+	pr_info_ratelimited("MX4DBG evt=PPE_LINK result=up speed=%d duplex=%d\n",
+			    speed, duplex);
 	/* Bank what the MAC the port is leaving has counted, then baseline
 	 * the one it arrives on: a rebase left to the periodic fold would
 	 * discard everything the new MAC counted in the meantime. Where the
@@ -3104,14 +3109,17 @@ int qca_ppe_fw_booted(struct net_device *conduit)
 	struct qca_ppe_priv *priv;
 
 	if (!conduit || !netdev_uses_dsa(conduit) ||
-	    conduit->dsa_ptr->ds->ops != &qca_ppe_ops)
+	    conduit->dsa_ptr->ds->ops != &qca_ppe_ops) {
+		pr_info("MX4DBG evt=PPE_RESTORE result=fail rc=%d\n", -ENODEV);
 		return -ENODEV;
+	}
 
 	priv = ds_to_priv(conduit->dsa_ptr->ds);
 	ppe_qm_pri_map_init(priv);
 	ppe_flow_qos_init(priv);
 	ppe_flow_excep_init(priv);
 	ppe_ports_mtu_write(priv);
+	pr_info("MX4DBG evt=PPE_RESTORE result=ok\n");
 
 	return 0;
 }
@@ -3131,6 +3139,7 @@ int qca_ppe_fw_ports_set(struct net_device *conduit)
 		return -ENODEV;
 
 	ppe_ports_mtu_write(ds_to_priv(conduit->dsa_ptr->ds));
+	pr_info("MX4DBG evt=PPE_PORTS result=ok\n");
 
 	return 0;
 }
@@ -3165,6 +3174,7 @@ int qca_ppe_fw_carrier_set(struct net_device *conduit,
 	if (!takes)
 		synchronize_rcu();
 	ppe_flow_drop_fw(priv);
+	pr_info("MX4DBG evt=PPE_STEERING enabled=%d result=ok\n", takes ? 1 : 0);
 
 	return 0;
 }
@@ -3450,6 +3460,7 @@ static int qca_ppe_probe(struct platform_device *pdev)
 	ppe_vp_debugfs_init(priv);
 
 	platform_set_drvdata(pdev, priv);
+	pr_info("MX4DBG evt=PPE_PROBE result=ok\n");
 
 	return 0;
 
@@ -3460,6 +3471,7 @@ err_flow:
 err_acl:
 	ppe_acl_exit(priv);
 	ppe_scheduler_exit(priv);
+	pr_info("MX4DBG evt=PPE_PROBE result=fail rc=%d\n", ret);
 	return ret;
 }
 

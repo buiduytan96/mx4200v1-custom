@@ -1,30 +1,72 @@
 #!/bin/sh
 # First-boot defaults for the MX4200v1 custom image. The marker lives in UCI,
 # so values the user changed are not reset by a later sysupgrade.
-[ "$(uci -q get system.@system[0].mx4200v1_custom_defaults)" = 1 ] && exit 0
+[ -r /lib/mx4dbg.sh ] && . /lib/mx4dbg.sh
+if ! command -v mx4dbg >/dev/null 2>&1; then
+	mx4dbg() { :; }
+fi
+
+[ "$(uci -q get system.@system[0].mx4200v1_custom_defaults)" = 1 ] && {
+	mx4dbg UCI_SKIP marker=1 || true
+	exit 0
+}
+
+mx4dbg UCI_START marker=0 || true
 
 # LuCI over HTTPS: redirect plain HTTP to HTTPS. uhttpd generates its
 # self-signed certificate on first start.
-uci -q set uhttpd.main.redirect_https='1' || exit 1
-uci -q commit uhttpd || exit 1
+uci -q set uhttpd.main.redirect_https='1' || {
+	mx4dbg UCI_FAIL stage=https_set || true
+	exit 1
+}
+uci -q commit uhttpd || {
+	mx4dbg UCI_FAIL stage=https_commit || true
+	exit 1
+}
+mx4dbg UCI_HTTPS redirect_https=1 || true
 
 # SQM stays disabled. Point the untouched stock queue (named eth1 by the
 # sqm-scripts feed) at ppe_cake.qos so that enabling it later runs CAKE on
 # PPE-offloaded flows too. A queue the user already changed is left alone.
 if [ "$(uci -q get sqm.eth1.script)" = piece_of_cake.qos ] &&
    [ "$(uci -q get sqm.eth1.enabled)" = 0 ]; then
-	uci -q set sqm.eth1.script='ppe_cake.qos' || exit 1
-	uci -q set sqm.eth1.qdisc='cake' || exit 1
-	uci -q set sqm.eth1.enabled='0' || exit 1
+	uci -q set sqm.eth1.script='ppe_cake.qos' || {
+		mx4dbg UCI_FAIL stage=sqm_set || true
+		exit 1
+	}
+	uci -q set sqm.eth1.qdisc='cake' || {
+		mx4dbg UCI_FAIL stage=sqm_set || true
+		exit 1
+	}
+	uci -q set sqm.eth1.enabled='0' || {
+		mx4dbg UCI_FAIL stage=sqm_set || true
+		exit 1
+	}
 	wan_dev=$(uci -q get network.wan.device)
 	if [ -n "$wan_dev" ]; then
-		uci -q set sqm.eth1.interface="${wan_dev%%.*}" || exit 1
+		uci -q set sqm.eth1.interface="${wan_dev%%.*}" || {
+			mx4dbg UCI_FAIL stage=sqm_set || true
+			exit 1
+		}
 	fi
-	uci -q commit sqm || exit 1
+	uci -q commit sqm || {
+		mx4dbg UCI_FAIL stage=sqm_commit || true
+		exit 1
+	}
+	mx4dbg UCI_SQM "script=ppe_cake qdisc=cake enabled=0" || true
+else
+	mx4dbg UCI_SQM "keep=user" || true
 fi
 
 # Only mark success after every required commit succeeded; otherwise a later
 # boot retries this script.
-uci -q set system.@system[0].mx4200v1_custom_defaults='1' || exit 1
-uci -q commit system || exit 1
+uci -q set system.@system[0].mx4200v1_custom_defaults='1' || {
+	mx4dbg UCI_FAIL stage=marker_set || true
+	exit 1
+}
+uci -q commit system || {
+	mx4dbg UCI_FAIL stage=marker_commit || true
+	exit 1
+}
+mx4dbg UCI_DONE marker=1 || true
 exit 0

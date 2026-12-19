@@ -1,0 +1,235 @@
+--- a/drivers/mtd/nand/raw/qcom_nandc.c
++++ b/drivers/mtd/nand/raw/qcom_nandc.c
+@@ -2321,9 +2321,11 @@
+ 	if (ret)
+ 		goto err_setup;
+ 
++	pr_info("MX4DBG evt=NAND_PROBE result=ok\n");
+ 	return 0;
+ 
+ err_setup:
++	pr_info_ratelimited("MX4DBG evt=NAND_PROBE result=fail rc=%d\n", ret);
+ 	qcom_nandc_unalloc(nandc);
+ err_nandc_alloc:
+ 	clk_disable_unprepare(nandc->aon_clk);
+--- a/drivers/remoteproc/qcom_q6v5_wcss_sec.c
++++ b/drivers/remoteproc/qcom_q6v5_wcss_sec.c
+@@ -49,11 +49,14 @@
+ 	int ret;
+ 
+ 	ret = qcom_q6v5_prepare(&wcss->q6);
+-	if (ret)
++	if (ret) {
++		pr_info_ratelimited("MX4DBG evt=WCSS_START result=fail stage=prepare rc=%d\n", ret);
+ 		return ret;
++	}
+ 
+ 	ret = qcom_pas_auth_and_reset(wcss->desc->pasid);
+ 	if (ret) {
++		pr_info_ratelimited("MX4DBG evt=WCSS_START result=fail stage=reset rc=%d\n", ret);
+ 		dev_err(dev, "wcss_reset failed\n");
+ 		goto unprepare;
+ 	}
+@@ -61,14 +64,17 @@
+ 	ret = qcom_q6v5_wait_for_start(&wcss->q6, Q6_WAIT_TIMEOUT);
+ 
+ 	if (ret == -ETIMEDOUT) {
++		pr_info_ratelimited("MX4DBG evt=WCSS_START result=fail stage=timeout rc=%d\n", ret);
+ 		dev_err(dev, "start timed out\n");
+ 		qcom_pas_shutdown(wcss->desc->pasid);
+ 		goto unprepare;
+ 	}
++	pr_info("MX4DBG evt=WCSS_START result=ok\n");
+ 
+ 	return 0;
+ 
+ unprepare:
++	pr_info_ratelimited("MX4DBG evt=WCSS_START result=fail rc=%d\n", ret);
+ 	qcom_q6v5_unprepare(&wcss->q6);
+ 
+ 	return ret;
+@@ -81,12 +87,18 @@
+ 	int ret;
+ 
+ 	ret = qcom_q6v5_request_stop(&wcss->q6, NULL);
+-	if (ret == -ETIMEDOUT)
++	if (ret == -ETIMEDOUT) {
++		pr_info_ratelimited("MX4DBG evt=WCSS_STOP result=timeout rc=%d\n", ret);
+ 		dev_err(dev, "timed out on wait\n");
++	}
+ 
+ 	ret = qcom_pas_shutdown(wcss->desc->pasid);
+-	if (ret)
++	if (ret) {
++		pr_info_ratelimited("MX4DBG evt=WCSS_STOP result=fail rc=%d\n", ret);
+ 		dev_err(dev, "Failed to shutdown %d\n", ret);
++	} else {
++		pr_info("MX4DBG evt=WCSS_STOP result=ok\n");
++	}
+ 
+ 	qcom_q6v5_unprepare(&wcss->q6);
+ 
+@@ -116,10 +128,13 @@
+ 	const struct firmware *fw_hdl;
+ 	int i, ret;
+ 
++	pr_info("MX4DBG evt=WCSS_LOAD start\n");
+ 	ret = qcom_mdt_load(dev, fw, rproc->firmware, wcss->desc->pasid, wcss->mem_region,
+ 			    wcss->mem_phys, wcss->mem_size, &wcss->mem_reloc);
+-	if (ret)
++	if (ret) {
++		pr_info_ratelimited("MX4DBG evt=WCSS_LOAD result=fail stage=mdt rc=%d\n", ret);
+ 		return ret;
++	}
+ 
+ 	for (i = 1; i < MAX_FIRMWARE; i++) {
+ 		if (!wcss->firmware[i])
+@@ -136,6 +151,7 @@
+ 		release_firmware(fw_hdl);
+ 
+ 		if (ret) {
++			pr_info_ratelimited("MX4DBG evt=WCSS_LOAD result=fail stage=extra rc=%d\n", ret);
+ 			dev_err(dev, "error %d loading firmware %s\n",
+ 				ret, wcss->firmware[i]);
+ 			return ret;
+@@ -143,6 +159,7 @@
+ 	}
+ 
+ 	qcom_pil_info_store("wcss", wcss->mem_phys, wcss->mem_size);
++	pr_info("MX4DBG evt=WCSS_LOAD result=ok\n");
+ 
+ 	return 0;
+ }
+@@ -337,6 +354,7 @@
+ 	}
+ 
+ 	platform_set_drvdata(pdev, rproc);
++	pr_info("MX4DBG evt=WCSS_PROBE result=ok\n");
+ 
+ 	return 0;
+ }
+--- a/drivers/cpufreq/qcom-cpufreq-nvmem.c
++++ b/drivers/cpufreq/qcom-cpufreq-nvmem.c
+@@ -580,10 +580,12 @@
+ 							  NULL, 0);
+ 	if (!IS_ERR(cpufreq_dt_pdev)) {
+ 		platform_set_drvdata(pdev, drv);
++		pr_info("MX4DBG evt=CPUFREQ_PROBE result=ok\n");
+ 		return 0;
+ 	}
+ 
+ 	ret = PTR_ERR(cpufreq_dt_pdev);
++	pr_info_ratelimited("MX4DBG evt=CPUFREQ_PROBE result=fail rc=%d\n", ret);
+ 	dev_err(cpu_dev, "Failed to register platform device\n");
+ 
+ free_opp:
+--- a/drivers/pmdomain/qcom/cpr4.c
++++ b/drivers/pmdomain/qcom/cpr4.c
+@@ -2865,6 +2865,7 @@
+ 	}
+ 
+ 	cpr4_debugfs_init(drv);
++	pr_info("MX4DBG evt=CPR4_PROBE result=ok\n");
+ 
+ 	return 0;
+ 
+@@ -2877,6 +2878,7 @@
+ 	/* Remove the genpds of the threads initialized so far */
+ 	while (i--)
+ 		pm_genpd_remove(&drv->threads[i].pd);
++	pr_info_ratelimited("MX4DBG evt=CPR4_PROBE result=fail rc=%d\n", ret);
+ 
+ 	return ret;
+ }
+--- a/drivers/watchdog/qcom-wdt.c
++++ b/drivers/watchdog/qcom-wdt.c
+@@ -351,10 +351,13 @@
+ 	}
+ 
+ 	ret = devm_watchdog_register_device(dev, &wdt->wdd);
+-	if (ret)
++	if (ret) {
++		pr_info_ratelimited("MX4DBG evt=WDT_PROBE result=fail rc=%d\n", ret);
+ 		return ret;
++	}
+ 
+ 	platform_set_drvdata(pdev, wdt);
++	pr_info("MX4DBG evt=WDT_PROBE result=ok\n");
+ 	return 0;
+ }
+ 
+--- a/drivers/thermal/qcom/tsens.c
++++ b/drivers/thermal/qcom/tsens.c
+@@ -1446,8 +1446,13 @@
+ 	}
+ 
+ 	ret = tsens_register(priv);
+-	if (!ret)
++	if (!ret) {
+ 		tsens_debug_init(pdev);
++		pr_info("MX4DBG evt=TSENS_PROBE result=ok sensors=%u\n",
++			priv->num_sensors);
++	} else {
++		pr_info_ratelimited("MX4DBG evt=TSENS_PROBE result=fail rc=%d\n", ret);
++	}
+ 
+ 	return ret;
+ }
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -3126,6 +3126,7 @@
+ 
+ 	zram_debugfs_register(zram);
+ 	pr_info("Added device: %s\n", zram->disk->disk_name);
++	pr_info("MX4DBG evt=ZRAM_ADD result=ok id=%d\n", device_id);
+ 	return device_id;
+ 
+ out_cleanup_disk:
+@@ -3134,6 +3135,7 @@
+ 	idr_remove(&zram_index_idr, device_id);
+ out_free_dev:
+ 	kfree(zram);
++	pr_info_ratelimited("MX4DBG evt=ZRAM_ADD result=fail rc=%d\n", ret);
+ 	return ret;
+ }
+ 
+--- a/drivers/i2c/busses/i2c-qup.c
++++ b/drivers/i2c/busses/i2c-qup.c
+@@ -1942,10 +1942,12 @@
+ 	ret = i2c_add_adapter(&qup->adap);
+ 	if (ret)
+ 		goto fail_runtime;
++	pr_info("MX4DBG evt=I2C_QUP_PROBE result=ok\n");
+ 
+ 	return 0;
+ 
+ fail_runtime:
++	pr_info_ratelimited("MX4DBG evt=I2C_QUP_PROBE result=fail rc=%d\n", ret);
+ 	pm_runtime_disable(qup->dev);
+ 	pm_runtime_set_suspended(qup->dev);
+ fail:
+--- a/drivers/leds/leds-pca963x.c
++++ b/drivers/leds/leds-pca963x.c
+@@ -522,7 +522,7 @@
+ 	struct device *dev = &client->dev;
+ 	struct pca963x_chipdef *chipdef;
+ 	struct pca963x *chip;
+-	int i, count;
++	int i, count, ret;
+ 
+ 	chipdef = &pca963x_chipdefs[id->driver_data];
+ 
+@@ -550,7 +550,12 @@
+ 	/* Disable LED all-call address, and power down initially */
+ 	i2c_smbus_write_byte_data(client, PCA963X_MODE1, BIT(4));
+ 
+-	return pca963x_register_leds(client, chip);
++	ret = pca963x_register_leds(client, chip);
++	if (ret)
++		pr_info_ratelimited("MX4DBG evt=LED_PCA963X_PROBE result=fail rc=%d\n", ret);
++	else
++		pr_info("MX4DBG evt=LED_PCA963X_PROBE result=ok leds=%d\n", count);
++	return ret;
+ }
+ 
+ static struct i2c_driver pca963x_driver = {

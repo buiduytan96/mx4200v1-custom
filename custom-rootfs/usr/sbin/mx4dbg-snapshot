@@ -1,0 +1,207 @@
+#!/bin/sh
+# MX4DBG debug-only boot/resource snapshots. Writes only to syslog RAM/kmsg,
+# never to flash. Finite set of events; the post-boot worker exits after 180s.
+MX4DBG_LIB="${MX4DBG_LIB:-/lib/mx4dbg.sh}"
+[ -r "$MX4DBG_LIB" ] && . "$MX4DBG_LIB"
+command -v mx4dbg >/dev/null 2>&1 || exit 0
+
+PROC="${MX4DBG_PROC:-/proc}"
+SYS="${MX4DBG_SYS:-/sys}"
+ETC="${MX4DBG_ETC:-/etc}"
+TMP="${MX4DBG_TMP:-/tmp}"
+DONE="$TMP/.mx4dbg_boot_done"
+
+count_entries() {
+	[ -d "$1" ] || { echo 0; return 0; }
+	ls "$1" 2>/dev/null | wc -l | tr -d ' '
+}
+
+log_identity() {
+	model="unknown"
+	if [ -r "$PROC/device-tree/model" ]; then
+		model=$(tr -d '\0' < "$PROC/device-tree/model" 2>/dev/null | tr ' ' '_' | cut -c1-80)
+	fi
+	[ -n "$model" ] || model="unknown"
+	rev="unknown"
+	[ -r "$ETC/openwrt_version" ] && rev=$(head -1 "$ETC/openwrt_version" 2>/dev/null | tr -d '\r\n')
+	[ -n "$rev" ] || rev="unknown"
+	rel="unknown"
+	[ -r "$ETC/openwrt_release" ] && rel=$(sed -n "s/^DISTRIB_RELEASE='\(.*\)'/\\1/p" "$ETC/openwrt_release" 2>/dev/null | head -1)
+	[ -n "$rel" ] || rel="unknown"
+	mx4dbg IDENT "model=$model release=$rel revision=$rev" || true
+}
+
+log_bootpart() {
+	bp="unknown"
+	if command -v fw_printenv >/dev/null 2>&1; then
+		v=$(fw_printenv -n boot_part 2>/dev/null) || v=""
+		case "$v" in
+		1|2) bp="$v" ;;
+		*) bp="unknown" ;;
+		esac
+	fi
+	mx4dbg BOOTPART "slot=$bp" || true
+}
+
+log_ubi_overlay() {
+	ubi=$(ls "$SYS/class/ubi" 2>/dev/null | grep -c '^ubi[0-9]' 2>/dev/null) || ubi=0
+	[ -n "$ubi" ] || ubi=0
+	overlay="no"
+	grep -q ' /overlay ' "$PROC/mounts" 2>/dev/null && overlay="yes"
+	mtd=$(grep -c '^mtd[0-9]' "$PROC/mtd" 2>/dev/null) || mtd=0
+	[ -n "$mtd" ] || mtd=0
+	mx4dbg UBI_OVERLAY "ubi_count=$ubi overlay=$overlay mtd_count=$mtd" || true
+}
+
+log_pstore() {
+	entries=0
+	[ -d "$SYS/fs/pstore" ] && entries=$(ls "$SYS/fs/pstore" 2>/dev/null | wc -l | tr -d ' ')
+	ramoops="no"
+	[ -d "$SYS/module/ramoops" ] && ramoops="yes"
+	mx4dbg PSTORE "entries=${entries:-0} ramoops=$ramoops" || true
+}
+
+log_wifi() {
+	pending="no"
+	[ -e "$ETC/nss-wifi.pending" ] && pending="yes"
+	nss="no"; [ -d "$SYS/module/nss_wifi_drv" ] && nss="yes"
+	cores=0
+	for d in "$SYS"/kernel/debug/*.nss; do
+		[ -d "$d" ] && cores=$((cores + 1))
+	done
+	ath="no"; [ -d "$SYS/module/ath11k" ] && ath="yes"
+	phys=$(count_entries "$SYS/class/ieee80211")
+	rpc=0; rpc_run=0
+	for r in "$SYS"/class/remoteproc/remoteproc*; do
+		[ -d "$r" ] || continue
+		rpc=$((rpc + 1))
+		[ "$(cat "$r/state" 2>/dev/null)" = "running" ] && rpc_run=$((rpc_run + 1))
+	done
+	mx4dbg WIFI "nss_mod=$nss marker=$pending nss_cores=$cores ath11k_mod=$ath phys=$phys rproc=$rpc rproc_running=$rpc_run" || true
+}
+
+log_usb() {
+	present=""
+	for m in dwc3 dwc3_qcom xhci_hcd xhci_plat_hcd usb_storage uas; do
+		[ -d "$SYS/module/$m" ] && present="$present,$m"
+	done
+	[ -n "$present" ] || present="none"
+	devs=$(count_entries "$SYS/bus/usb/devices")
+	phys=$(count_entries "$SYS/class/phy")
+	mx4dbg USB "modules=$present devices=$devs phys=$phys" || true
+}
+
+log_wan_svc() {
+	wan="unknown"
+	dev=$(uci -q get network.wan.device 2>/dev/null) || dev=""
+	case "$dev" in *.*) dev="${dev%%.*}" ;; esac
+	if [ -n "$dev" ] && [ -r "$SYS/class/net/$dev/operstate" ]; then
+		st=$(cat "$SYS/class/net/$dev/operstate" 2>/dev/null)
+		case "$st" in up) wan="up" ;; down) wan="down" ;; *) wan="other" ;; esac
+	elif command -v ubus >/dev/null 2>&1; then
+		if ubus call network.interface.wan status 2>/dev/null | grep -q '"up":[[:space:]]*true'; then
+			wan="up"
+		else
+			wan="not_up"
+		fi
+	fi
+	mx4dbg WAN "state=$wan" || true
+
+	hw=$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null) || hw="unknown"
+	sw=$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null) || sw="unknown"
+	mx4dbg EDMA_PPE "flow_offload_hw=$hw flow_offload_sw=$sw" || true
+
+	sqm=$(uci -q get sqm.eth1.enabled 2>/dev/null) || sqm="unknown"
+	script=$(uci -q get sqm.eth1.script 2>/dev/null) || script="unknown"
+	qdisc=$(uci -q get sqm.eth1.qdisc 2>/dev/null) || qdisc="unknown"
+	pbr=$(uci -q get pbr.config.enabled 2>/dev/null) || pbr="unknown"
+	adblock=$(uci -q get adblock-fast.config.enabled 2>/dev/null) || adblock="unknown"
+	mx4dbg SVC "sqm=${sqm:-unknown} sqm_script=${script:-unknown} sqm_qdisc=${qdisc:-unknown} pbr=${pbr:-unknown} adblock=${adblock:-unknown}" || true
+}
+
+log_drivers() {
+	cpufreq="unknown"
+	[ -r "$SYS/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq" ] && cpufreq=$(cat "$SYS/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq" 2>/dev/null)
+	tz=0; tmax="unknown"
+	for z in "$SYS"/class/thermal/thermal_zone*/temp; do
+		[ -r "$z" ] || continue
+		tz=$((tz + 1))
+		v=$(cat "$z" 2>/dev/null)
+		case "$v" in *[!0-9-]*|"") continue ;; esac
+		if [ "$tmax" = "unknown" ] || [ "$v" -gt "$tmax" ]; then tmax="$v"; fi
+	done
+	wdt=0; wstate="unknown"
+	for w in "$SYS"/class/watchdog/watchdog*; do
+		[ -d "$w" ] || continue
+		wdt=$((wdt + 1))
+		[ "$wstate" = "unknown" ] && wstate=$(cat "$w/state" 2>/dev/null)
+	done
+	i2c=$(count_entries "$SYS/bus/i2c/devices")
+	leds=$(count_entries "$SYS/class/leds")
+	gpio=$(count_entries "$SYS/bus/gpio/devices")
+	hci=$(count_entries "$SYS/class/bluetooth")
+	mx4dbg DRV "cpufreq_khz=${cpufreq:-unknown} thermal_zones=$tz thermal_max_mC=${tmax:-unknown} wdt_count=$wdt wdt_state=${wstate:-unknown} i2c_devs=$i2c leds=$leds gpiochips=$gpio hci=$hci" || true
+}
+
+log_res() {
+	phase="$1"
+	mt=$(awk '$1=="MemTotal:"{print $2}' "$PROC/meminfo" 2>/dev/null); mt=${mt:-unknown}
+	ma=$(awk '$1=="MemAvailable:"{print $2}' "$PROC/meminfo" 2>/dev/null); ma=${ma:-unknown}
+	st=$(awk '$1=="SwapTotal:"{print $2}' "$PROC/meminfo" 2>/dev/null); st=${st:-unknown}
+	sf=$(awk '$1=="SwapFree:"{print $2}' "$PROC/meminfo" 2>/dev/null); sf=${sf:-unknown}
+	l1="?"; l5="?"; l15="?"
+	[ -r "$PROC/loadavg" ] && read -r l1 l5 l15 _ < "$PROC/loadavg" 2>/dev/null || true
+	cpu="na"
+	c1=$(awk '$1=="cpu"{print $2+$3+$4+$5+$6+$7+$8+$9, $5+$6}' "$PROC/stat" 2>/dev/null)
+	if [ -n "$c1" ]; then
+		sleep 1
+		c2=$(awk '$1=="cpu"{print $2+$3+$4+$5+$6+$7+$8+$9, $5+$6}' "$PROC/stat" 2>/dev/null)
+		set -- $c1 $c2
+		if [ "$#" -eq 4 ]; then
+			dt=$(( $3 - $1 )); di=$(( $4 - $2 ))
+			if [ "$dt" -gt 0 ]; then cpu=$(( (dt - di) * 100 / dt )); fi
+		fi
+	fi
+	zram="unknown"
+	[ -r "$SYS/block/zram0/disksize" ] && zram=$(cat "$SYS/block/zram0/disksize" 2>/dev/null)
+	mx4dbg RES "phase=$phase mem_total_kb=$mt mem_avail_kb=$ma swap_total_kb=$st swap_free_kb=$sf load1=${l1:-?} load5=${l5:-?} load15=${l15:-?} cpu_busy_pct=$cpu zram_bytes=${zram:-unknown}" || true
+}
+
+case "${1:-}" in
+boot)
+	if [ -e "$DONE" ]; then
+		exit 0
+	fi
+	: > "$DONE" 2>/dev/null || true
+	mx4dbg BOOT "phase=init" || true
+	log_identity
+	log_bootpart
+	log_ubi_overlay
+	log_pstore
+	log_wifi
+	log_usb
+	log_wan_svc
+	log_drivers
+	if [ "${MX4DBG_NO_SPAWN:-0}" != 1 ]; then
+		(
+			sleep "${MX4DBG_SLEEP1:-15}"
+			"$0" phase post15
+			sleep "${MX4DBG_SLEEP2:-45}"
+			"$0" phase post60
+			sleep "${MX4DBG_SLEEP3:-120}"
+			"$0" phase post180
+		) >/dev/null 2>&1 &
+	fi
+	;;
+phase)
+	phase="${2:-unknown}"
+	log_res "$phase"
+	log_wifi
+	log_wan_svc
+	log_drivers
+	;;
+*)
+	exit 0
+	;;
+esac
+exit 0

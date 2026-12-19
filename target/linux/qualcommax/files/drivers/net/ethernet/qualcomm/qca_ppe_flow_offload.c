@@ -2304,6 +2304,7 @@ void ppe_flow_drop_fw(struct qca_ppe_priv *priv)
 	guard(mutex)(&priv->flow_lock);
 	guard(mutex)(&priv->vlan_lock);
 
+	pr_info("MX4DBG evt=PPE_FLOW_PURGE result=ok\n");
 	list_for_each_entry_safe(entry, tmp, &priv->flow_list, list)
 		if (entry->steer || entry->vpf.key.vp || entry->xdev)
 			ppe_flow_drop(priv, entry);

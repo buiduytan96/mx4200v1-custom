@@ -1,0 +1,79 @@
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2472,6 +2472,7 @@
+ 	}
+ 	ath11k_hif_irq_enable(ab);
+ 	mutex_unlock(&ab->core_lock);
++	pr_info("MX4DBG evt=ATH11K_FW_READY result=ok\n");
+ 
+ 	return 0;
+ 
+@@ -2483,6 +2484,7 @@
+ 	mutex_unlock(&ab->core_lock);
+ err_firmware_stop:
+ 	ath11k_qmi_firmware_stop(ab);
++	pr_info_ratelimited("MX4DBG evt=ATH11K_FW_READY result=fail rc=%d\n", ret);
+ 
+ 	return ret;
+ }
+@@ -2918,11 +2920,13 @@
+ 		ath11k_err(ab, "failed to create soc core: %d\n", ret);
+ 		goto err_unregister_pm_notifier;
+ 	}
++	pr_info("MX4DBG evt=ATH11K_CORE_INIT result=ok\n");
+ 
+ 	return 0;
+ 
+ err_unregister_pm_notifier:
+ 	ath11k_core_pm_notifier_unregister(ab);
++	pr_info_ratelimited("MX4DBG evt=ATH11K_CORE_INIT result=fail rc=%d\n", ret);
+ 
+ 	return ret;
+ }
+--- a/drivers/net/wireless/ath/ath11k/ahb.c
++++ b/drivers/net/wireless/ath/ath11k/ahb.c
+@@ -1315,6 +1315,7 @@
+ 	}
+ 
+ 	ath11k_qmi_fwreset_from_cold_boot(ab);
++	pr_info("MX4DBG evt=ATH11K_AHB_PROBE result=ok\n");
+ 
+ 	return 0;
+ 
+@@ -1336,6 +1337,7 @@
+ err_core_free:
+ 	ath11k_core_free(ab);
+ 	platform_set_drvdata(pdev, NULL);
++	pr_info_ratelimited("MX4DBG evt=ATH11K_AHB_PROBE result=fail rc=%d\n", ret);
+ 
+ 	return ret;
+ }
+--- a/drivers/net/wireless/ath/ath11k/qmi.c
++++ b/drivers/net/wireless/ath/ath11k/qmi.c
+@@ -2911,6 +2911,7 @@
+ 	if (ab->hw_params.fw_wmi_diag_event) {
+ 		ret = ath11k_qmi_wlanfw_wlan_ini_send(ab, true);
+ 		if (ret < 0) {
++			pr_info_ratelimited("MX4DBG evt=ATH11K_FW_START result=fail stage=ini rc=%d\n", ret);
+ 			ath11k_warn(ab, "qmi failed to send wlan fw ini:%d\n", ret);
+ 			return ret;
+ 		}
+@@ -2918,15 +2919,18 @@
+ 
+ 	ret = ath11k_qmi_wlanfw_wlan_cfg_send(ab);
+ 	if (ret < 0) {
++		pr_info_ratelimited("MX4DBG evt=ATH11K_FW_START result=fail stage=cfg rc=%d\n", ret);
+ 		ath11k_warn(ab, "qmi failed to send wlan cfg: %d\n", ret);
+ 		return ret;
+ 	}
+ 
+ 	ret = ath11k_qmi_wlanfw_mode_send(ab, mode);
+ 	if (ret < 0) {
++		pr_info_ratelimited("MX4DBG evt=ATH11K_FW_START result=fail stage=mode rc=%d\n", ret);
+ 		ath11k_warn(ab, "qmi failed to send wlan fw mode: %d\n", ret);
+ 		return ret;
+ 	}
++	pr_info("MX4DBG evt=ATH11K_FW_START result=ok mode=0x%x\n", mode);
+ 
+ 	return 0;
+ }
