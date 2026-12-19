@@ -10,6 +10,7 @@ SYS="${MX4DBG_SYS:-/sys}"
 ETC="${MX4DBG_ETC:-/etc}"
 TMP="${MX4DBG_TMP:-/tmp}"
 DONE="$TMP/.mx4dbg_boot_done"
+SSH_KEYGEN="${MX4DBG_SSH_KEYGEN:-/usr/bin/ssh-keygen}"
 
 count_entries() {
 	[ -d "$1" ] || { echo 0; return 0; }
@@ -29,6 +30,28 @@ log_identity() {
 	[ -r "$ETC/openwrt_release" ] && rel=$(sed -n "s/^DISTRIB_RELEASE='\(.*\)'/\\1/p" "$ETC/openwrt_release" 2>/dev/null | head -1)
 	[ -n "$rel" ] || rel="unknown"
 	mx4dbg IDENT "model=$model release=$rel revision=$rev" || true
+}
+
+log_ssh_hostkey() {
+	fp="unavailable"
+	pub="$ETC/ssh/ssh_host_ed25519_key.pub"
+	if [ ! -L "$pub" ] && [ -f "$pub" ] && [ -r "$pub" ] && [ -x "$SSH_KEYGEN" ]; then
+		out=$("$SSH_KEYGEN" -l -E sha256 -f "$pub" 2>/dev/null) || out=""
+		if [ -n "$out" ]; then
+			fp=$(printf '%s\n' "$out" | awk '
+				NR == 1 && NF >= 3 && $1 == "256" && $NF == "(ED25519)" &&
+				length($2) == 50 && substr($2, 1, 7) == "SHA256:" &&
+				substr($2, 8) ~ /^[A-Za-z0-9+\/]+$/ {
+					fp = $2
+					next
+				}
+				{ bad = 1 }
+				END { if (NR == 1 && !bad && fp != "") print fp }
+			' 2>/dev/null) || fp="unavailable"
+			[ -n "$fp" ] || fp="unavailable"
+		fi
+	fi
+	mx4dbg SSH_HOSTKEY "fp=$fp" || true
 }
 
 log_bootpart() {
@@ -175,6 +198,7 @@ boot)
 	: > "$DONE" 2>/dev/null || true
 	mx4dbg BOOT "phase=init" || true
 	log_identity
+	log_ssh_hostkey
 	log_bootpart
 	log_ubi_overlay
 	log_pstore
@@ -196,6 +220,7 @@ boot)
 phase)
 	phase="${2:-unknown}"
 	log_res "$phase"
+	log_ssh_hostkey
 	log_wifi
 	log_wan_svc
 	log_drivers

@@ -49,6 +49,29 @@ esac
 EOF
 chmod 0755 "$tmp/bin/"*
 
+# Standard OpenSSH test keys (public key/fingerprint test, no router involved).
+TEST_KEYGEN="${MX4DBG_TEST_SSH_KEYGEN:-/usr/bin/ssh-keygen}"
+[ -x "$TEST_KEYGEN" ] || TEST_KEYGEN=$(command -v ssh-keygen || true)
+[ -n "$TEST_KEYGEN" ] && [ -x "$TEST_KEYGEN" ] || {
+	echo "ssh-keygen is required for the public-key mock test" >&2
+	exit 1
+}
+mkdir -p "$tmp/etc/ssh" "$tmp/keygen"
+"$TEST_KEYGEN" -q -t ed25519 -N '' -C 'MOCK_PUB_COMMENT_SECRET' \
+	-f "$tmp/keygen/ssh_host_ed25519_key"
+"$TEST_KEYGEN" -q -t rsa -b 2048 -N '' -C 'MOCK_RSA_COMMENT_SECRET' \
+	-f "$tmp/keygen/ssh_host_rsa_key"
+VALID_PUB="$tmp/etc/ssh/ssh_host_ed25519_key.pub"
+cp "$tmp/keygen/ssh_host_ed25519_key.pub" "$VALID_PUB"
+EXPECTED_FP=$("$TEST_KEYGEN" -l -E sha256 -f "$tmp/keygen/ssh_host_ed25519_key.pub" | awk '{print $2}')
+case "$EXPECTED_FP" in
+	SHA256:*) ;;
+	*) echo "unexpected test fingerprint: $EXPECTED_FP" >&2; exit 1 ;;
+esac
+RAW_PUB_BODY=$(awk '{print $2}' "$VALID_PUB")
+printf '%s\n' 'MOCK_SECRET_PRIVATE_LEAK' > "$tmp/etc/ssh/ssh_host_ed25519_key"
+export MX4DBG_SSH_KEYGEN="$TEST_KEYGEN"
+
 # Mock sysfs/procfs/etc; secrets are planted in files that must never be logged.
 mkdir -p "$tmp/sys/class/ubi/ubi0" "$tmp/sys/fs/pstore" "$tmp/sys/module/ramoops" \
 	"$tmp/sys/module/nss_wifi_drv" "$tmp/sys/kernel/debug/core.nss" \
@@ -107,6 +130,15 @@ ok() { echo "  ok: $1"; }
 bad() { echo "  FAIL: $1" >&2; failures=$((failures + 1)); }
 expect_grep() { grep -qE "$1" "$2" && ok "$3" || bad "$3 ($2: $(tr '\n' ' ' < "$2" 2>/dev/null))"; }
 expect_no_grep() { ! grep -qE "$1" "$2" && ok "$3" || bad "$3 (found '$1' in $2)"; }
+expect_no_fixed() { ! grep -qF -- "$1" "$2" && ok "$3" || bad "$3 (found raw value in $2)"; }
+expect_ssh_fp() {
+	local file="$1" want="$2" label="$3" line
+	line=$(grep 'evt=SSH_HOSTKEY ' "$file" 2>/dev/null | tail -1)
+	case "$line" in
+		*" evt=SSH_HOSTKEY fp=${want}") ok "$label" ;;
+		*) bad "$label (got: ${line:-<none>})" ;;
+	esac
+}
 
 # Create a UNIX socket so mx4dbg takes the syslog-RAM path.
 python3 - "$MX4DBG_DEV_LOG" <<'PY' &
@@ -147,9 +179,13 @@ echo "== boot snapshot success/events/no secret leak =="
 : > "$MOCK_LOGGER_LOG"; : > "$MX4DBG_DEV_KMSG"; : > "$MX4DBG_DEV_CONSOLE"
 MX4DBG_NO_SPAWN=1 sh "$SNAP" boot; rc=$?
 [ "$rc" -eq 0 ] && ok "snapshot boot exits 0" || bad "snapshot boot exited $rc"
-for ev in BOOT IDENT BOOTPART UBI_OVERLAY PSTORE WIFI USB EDMA_PPE WAN SVC DRV; do
+for ev in BOOT IDENT SSH_HOSTKEY BOOTPART UBI_OVERLAY PSTORE WIFI USB EDMA_PPE WAN SVC DRV; do
 	expect_grep "evt=$ev " "$MOCK_LOGGER_LOG" "snapshot logs $ev"
 done
+expect_ssh_fp "$MOCK_LOGGER_LOG" "$EXPECTED_FP" "snapshot logs Ed25519 test-key fingerprint token"
+expect_no_fixed "$RAW_PUB_BODY" "$MOCK_LOGGER_LOG" "snapshot does not log raw public key"
+expect_no_fixed "MOCK_PUB_COMMENT_SECRET" "$MOCK_LOGGER_LOG" "snapshot does not log key comment"
+expect_no_fixed "MOCK_SECRET_PRIVATE_LEAK" "$MOCK_LOGGER_LOG" "snapshot never reads/logs private decoy"
 for secret in MOCK_SECRET_SSID_LEAK MOCK_SECRET_PASS_LEAK MOCK_SECRET_CMDLINE MOCK_SECRET_MAC AA:BB:CC:DD:EE:FF 192.0.2.123; do
 	expect_no_grep "$secret" "$MOCK_LOGGER_LOG" "snapshot does not leak $secret"
 done
@@ -163,6 +199,7 @@ expect_grep "evt=RES phase=post15" "$MOCK_LOGGER_LOG" "post snapshot logs RAM/zr
 expect_grep "mem_avail_kb=400000" "$MOCK_LOGGER_LOG" "post snapshot logs MemAvailable"
 expect_grep "thermal_max_mC=55000" "$MOCK_LOGGER_LOG" "post snapshot logs thermal max"
 expect_grep "zram_bytes=268435456" "$MOCK_LOGGER_LOG" "post snapshot logs zram size"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "$EXPECTED_FP" "post snapshot logs SSH_HOSTKEY fingerprint token"
 expect_no_grep "MOCK_SECRET" "$MOCK_LOGGER_LOG" "post snapshot has no secret"
 
 echo "== logger failure during snapshot still exits 0 and falls back =="
@@ -170,6 +207,8 @@ echo "== logger failure during snapshot still exits 0 and falls back =="
 MOCK_LOGGER_MODE=fail MX4DBG_NO_SPAWN=1 sh "$SNAP" boot; rc=$?
 [ "$rc" -eq 0 ] && ok "snapshot logger failure exits 0" || bad "snapshot logger failure exit $rc"
 expect_grep "evt=BOOT phase=init" "$MX4DBG_DEV_KMSG" "snapshot fallback writes BOOT to kmsg"
+expect_ssh_fp "$MX4DBG_DEV_KMSG" "$EXPECTED_FP" "snapshot fallback kmsg logs SSH_HOSTKEY token"
+expect_no_fixed "$RAW_PUB_BODY" "$MX4DBG_DEV_KMSG" "kmsg fallback has no raw public key"
 
 echo "== finite post-boot schedule (default 15/45/120) =="
 : > "$MOCK_LOGGER_LOG"; : > "$MOCK_SLEEP_LOG"; rm -f "$MX4DBG_TMP/.mx4dbg_boot_done"
@@ -183,11 +222,119 @@ expect_grep "^45$" "$MOCK_SLEEP_LOG" "schedule sleeps 45s second"
 expect_grep "^120$" "$MOCK_SLEEP_LOG" "schedule sleeps 120s final"
 [ "$(grep -c 'evt=RES phase=post' "$MOCK_LOGGER_LOG")" -eq 3 ] && ok "exactly 3 post-boot snapshots" || bad "post snapshots: $(grep -c 'evt=RES phase=post' "$MOCK_LOGGER_LOG")"
 [ "$(grep -c 'evt=BOOT phase=init' "$MOCK_LOGGER_LOG")" -eq 1 ] && ok "boot logged once for schedule" || bad "boot log count: $(grep -c 'evt=BOOT phase=init' "$MOCK_LOGGER_LOG")"
+[ "$(grep -c 'evt=SSH_HOSTKEY ' "$MOCK_LOGGER_LOG")" -eq 4 ] && ok "SSH_HOSTKEY logged at boot + 3 post milestones" || bad "SSH_HOSTKEY count: $(grep -c 'evt=SSH_HOSTKEY ' "$MOCK_LOGGER_LOG")"
 
 echo "== duplicate boot invocation is suppressed =="
 : > "$MOCK_LOGGER_LOG"
 MX4DBG_NO_SPAWN=1 sh "$SNAP" boot
 ! grep -q "evt=BOOT phase=init" "$MOCK_LOGGER_LOG" && ok "duplicate boot snapshot suppressed" || bad "duplicate boot emitted BOOT"
+
+echo "== SSH_HOSTKEY test key: only token, no raw/comment/private =="
+run_ssh_boot() {
+	: > "$MOCK_LOGGER_LOG"; : > "$MX4DBG_DEV_KMSG"; rm -f "$MX4DBG_TMP/.mx4dbg_boot_done"
+	MX4DBG_NO_SPAWN=1 sh "$SNAP" boot >/dev/null 2>&1
+	rc=$?
+	[ "$rc" -eq 0 ] && ok "$1 exits 0" || bad "$1 exited $rc"
+}
+restore_valid_pub() {
+	rm -f "$VALID_PUB"
+	cp "$tmp/keygen/ssh_host_ed25519_key.pub" "$VALID_PUB"
+}
+restore_valid_pub
+run_ssh_boot "valid Ed25519 key"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "$EXPECTED_FP" "valid test key logs only SHA256 token"
+[ "$(grep -c 'evt=SSH_HOSTKEY ' "$MOCK_LOGGER_LOG")" -eq 1 ] && ok "one SSH_HOSTKEY event per boot snapshot" || bad "unexpected SSH_HOSTKEY count"
+expect_no_fixed "$RAW_PUB_BODY" "$MOCK_LOGGER_LOG" "raw public key body not logged"
+expect_no_fixed "MOCK_PUB_COMMENT_SECRET" "$MOCK_LOGGER_LOG" "public key comment not logged"
+expect_no_fixed "MOCK_SECRET_PRIVATE_LEAK" "$MOCK_LOGGER_LOG" "private-key decoy not logged"
+
+echo "== SSH_HOSTKEY unavailable: missing/symlink/wrong type/malformed =="
+rm -f "$VALID_PUB"
+run_ssh_boot "missing .pub"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "unavailable" "missing .pub logs only unavailable"
+expect_no_grep "evt=SSH_HOSTKEY .*SHA256:" "$MOCK_LOGGER_LOG" "missing .pub leaks no fingerprint"
+ln -s "$tmp/keygen/ssh_host_ed25519_key.pub" "$VALID_PUB"
+run_ssh_boot "symlink .pub"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "unavailable" "symlink .pub logs only unavailable"
+expect_no_grep "evt=SSH_HOSTKEY .*SHA256:" "$MOCK_LOGGER_LOG" "symlink .pub leaks no fingerprint"
+rm -f "$VALID_PUB"
+cp "$tmp/keygen/ssh_host_rsa_key.pub" "$VALID_PUB"
+run_ssh_boot "RSA key at Ed25519 path"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "unavailable" "wrong key type logs only unavailable"
+expect_no_grep "evt=SSH_HOSTKEY .*SHA256:" "$MOCK_LOGGER_LOG" "wrong key type leaks no fingerprint"
+expect_no_fixed "MOCK_RSA_COMMENT_SECRET" "$MOCK_LOGGER_LOG" "wrong key type comment not logged"
+printf '%s\n' 'ssh-ed25519 MOCK_SECRET_RAW_PUB MOCK_SECRET_PUB_COMMENT' > "$VALID_PUB"
+run_ssh_boot "malformed .pub"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "unavailable" "malformed .pub logs only unavailable"
+expect_no_fixed "MOCK_SECRET_RAW_PUB" "$MOCK_LOGGER_LOG" "malformed raw .pub not logged"
+expect_no_fixed "MOCK_SECRET_PUB_COMMENT" "$MOCK_LOGGER_LOG" "malformed comment not logged"
+expect_no_grep "evt=SSH_HOSTKEY .*SHA256:" "$MOCK_LOGGER_LOG" "malformed .pub leaks no fingerprint"
+
+echo "== SSH_HOSTKEY keygen failure/format strictness =="
+cat > "$tmp/bin/fake-keygen-fail" <<'EOF'
+#!/bin/sh
+echo "MOCK_SECRET_KEYGEN_STDERR" >&2
+exit 1
+EOF
+cat > "$tmp/bin/fake-keygen-short" <<'EOF'
+#!/bin/sh
+printf '%s\n' '256 SHA256:short MOCK_SECRET_SHORT_COMMENT (ED25519)'
+EOF
+cat > "$tmp/bin/fake-keygen-rsa" <<'EOF'
+#!/bin/sh
+printf '%s\n' '256 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA MOCK_SECRET_FAKE_RSA (RSA)'
+EOF
+cat > "$tmp/bin/fake-keygen-multiline" <<EOF
+#!/bin/sh
+printf '%s\n' '256 $EXPECTED_FP MOCK_SECRET_LINE1 (ED25519)' 'MOCK_SECRET_LINE2'
+EOF
+cat > "$tmp/bin/fake-keygen-comment" <<EOF
+#!/bin/sh
+printf '%s\n' '256 $EXPECTED_FP MOCK_SECRET_FAKE_COMMENT (ED25519)'
+EOF
+FAKE_PLUS_SLASH="SHA256:AAAAAAAAAAAAAAAAAAAA+/BBBBBBBBBBBBBBBBBBBBB"
+cat > "$tmp/bin/fake-keygen-plus-slash" <<EOF
+#!/bin/sh
+printf '%s\n' '256 $FAKE_PLUS_SLASH MOCK_SECRET_PLUSSLASH (ED25519)'
+EOF
+chmod 0755 "$tmp/bin/"fake-keygen-*
+restore_valid_pub
+: > "$MOCK_LOGGER_LOG"; : > "$MX4DBG_DEV_KMSG"; rm -f "$MX4DBG_TMP/.mx4dbg_boot_done"
+MX4DBG_SSH_KEYGEN="$tmp/bin/fake-keygen-fail" MX4DBG_NO_SPAWN=1 sh "$SNAP" boot >/dev/null 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "keygen failure exits 0" || bad "keygen failure exited $rc"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "unavailable" "keygen failure logs only unavailable"
+expect_no_fixed "MOCK_SECRET_KEYGEN_STDERR" "$MOCK_LOGGER_LOG" "keygen stderr secret not logged"
+: > "$MOCK_LOGGER_LOG"; rm -f "$MX4DBG_TMP/.mx4dbg_boot_done"
+MX4DBG_SSH_KEYGEN="$tmp/bin/no-such-keygen" MX4DBG_NO_SPAWN=1 sh "$SNAP" boot >/dev/null 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "missing keygen exits 0" || bad "missing keygen exited $rc"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "unavailable" "missing keygen logs only unavailable"
+for fake in short rsa multiline; do
+	: > "$MOCK_LOGGER_LOG"; rm -f "$MX4DBG_TMP/.mx4dbg_boot_done"
+	MX4DBG_SSH_KEYGEN="$tmp/bin/fake-keygen-$fake" MX4DBG_NO_SPAWN=1 sh "$SNAP" boot >/dev/null 2>&1
+	rc=$?
+	[ "$rc" -eq 0 ] && ok "fake-$fake exits 0" || bad "fake-$fake exited $rc"
+	expect_ssh_fp "$MOCK_LOGGER_LOG" "unavailable" "fake-$fake rejected as unavailable"
+	expect_no_grep "evt=SSH_HOSTKEY .*SHA256:" "$MOCK_LOGGER_LOG" "fake-$fake leaks no token"
+done
+expect_no_fixed "MOCK_SECRET_SHORT_COMMENT" "$MOCK_LOGGER_LOG" "short fake comment not logged"
+expect_no_fixed "MOCK_SECRET_FAKE_RSA" "$MOCK_LOGGER_LOG" "fake RSA comment not logged"
+expect_no_fixed "MOCK_SECRET_LINE1" "$MOCK_LOGGER_LOG" "multiline first line comment not logged"
+expect_no_fixed "MOCK_SECRET_LINE2" "$MOCK_LOGGER_LOG" "multiline second line not logged"
+: > "$MOCK_LOGGER_LOG"; rm -f "$MX4DBG_TMP/.mx4dbg_boot_done"
+MX4DBG_SSH_KEYGEN="$tmp/bin/fake-keygen-comment" MX4DBG_NO_SPAWN=1 sh "$SNAP" boot >/dev/null 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "fake-comment exits 0" || bad "fake-comment exited $rc"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "$EXPECTED_FP" "valid fake output logs only token"
+expect_no_fixed "MOCK_SECRET_FAKE_COMMENT" "$MOCK_LOGGER_LOG" "valid fake output comment not logged"
+: > "$MOCK_LOGGER_LOG"; rm -f "$MX4DBG_TMP/.mx4dbg_boot_done"
+MX4DBG_SSH_KEYGEN="$tmp/bin/fake-keygen-plus-slash" MX4DBG_NO_SPAWN=1 sh "$SNAP" boot >/dev/null 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "fake-plus-slash exits 0" || bad "fake-plus-slash exited $rc"
+expect_ssh_fp "$MOCK_LOGGER_LOG" "$FAKE_PLUS_SLASH" "OpenSSH +/ base64 fingerprint accepted"
+expect_no_fixed "MOCK_SECRET_PLUSSLASH" "$MOCK_LOGGER_LOG" "plus-slash comment not logged"
+export MX4DBG_SSH_KEYGEN="$TEST_KEYGEN"
 
 if (( failures > 0 )); then
 	echo "MX4DBG MOCK FAILED: $failures failure(s)" >&2

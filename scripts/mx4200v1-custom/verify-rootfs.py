@@ -18,6 +18,32 @@ def require_file(rel, executable=False):
     return path
 
 
+def require_symlink(rel, target_rel, executable=False):
+    path = os.path.join(root, rel)
+    if not os.path.lexists(path):
+        errors.append(f"missing symlink: /{rel}")
+        return None
+    if not os.path.islink(path):
+        errors.append(f"not a symlink: /{rel}")
+        return None
+    target = os.readlink(path)
+    if target.startswith("/"):
+        resolved = target.lstrip("/")
+    else:
+        resolved = os.path.normpath(os.path.join(os.path.dirname(rel), target))
+    if resolved != target_rel:
+        errors.append(f"symlink /{rel} -> {target} != /{target_rel}")
+        return None
+    real = os.path.join(root, target_rel)
+    if not os.path.isfile(real):
+        errors.append(f"symlink target missing: /{target_rel}")
+        return None
+    if executable and not os.access(real, os.X_OK):
+        errors.append(f"symlink target not executable: /{target_rel}")
+        return None
+    return real
+
+
 def parse_uci(rel):
     """Parse the UCI subset used by package config files (comments ignored)."""
     path = require_file(rel)
@@ -170,6 +196,7 @@ def main():
         "openssh-keygen", "openssl-util", "libustream-openssl20201210",
         "zram-swap", "kmod-zram", "kmod-nft-offload",
         "ipq-wifi-linksys_mx4200", "kmod-hci-uart", "kmod-leds-pca963x",
+        "logd", "ubox", "rpcd-mod-file", "luci-base", "luci-mod-status",
     ]:
         expect(pkg in installed_pkgs, f"package not installed in rootfs: {pkg}")
 
@@ -334,11 +361,60 @@ def main():
     if snap:
         stext = open(snap, encoding="utf-8").read()
         for ev in ["BOOT", "IDENT", "BOOTPART", "UBI_OVERLAY", "PSTORE",
-                   "WIFI", "USB", "EDMA_PPE", "WAN", "SVC", "DRV", "RES"]:
+                   "WIFI", "USB", "EDMA_PPE", "WAN", "SVC", "DRV", "RES",
+                   "SSH_HOSTKEY"]:
             expect(f"mx4dbg {ev} " in stext or f"mx4dbg {ev} \"" in stext,
                    f"mx4dbg-snapshot missing event {ev}")
         expect("MX4DBG_SLEEP1" in stext and "MX4DBG_SLEEP3" in stext and
                "phase post180" in stext, "mx4dbg-snapshot finite schedule missing")
+        expect(stext.count("log_ssh_hostkey") >= 3,
+               "mx4dbg-snapshot must call log_ssh_hostkey at boot and post-boot snapshots")
+        expect('"/usr/bin/ssh-keygen"' in stext and
+               'ssh_host_ed25519_key.pub' in stext and
+               '-l -E sha256 -f "$pub"' in stext and
+               'fp="unavailable"' in stext and
+               'mx4dbg SSH_HOSTKEY "fp=$fp"' in stext,
+               "mx4dbg-snapshot SSH_HOSTKEY helper/path/format missing")
+
+    # OpenSSH host key creation/use and LuCI System Log RAM reading chain.
+    sshd_init = require_file("etc/init.d/sshd")
+    if sshd_init:
+        itext = open(sshd_init, encoding="utf-8").read()
+        expect("for type in rsa ed25519 mldsa44-ed25519" in itext and
+               "key=/etc/ssh/ssh_host_$(echo $type | tr - _)_key" in itext and
+               "/usr/bin/ssh-keygen -N '' -t $type -f $key" in itext,
+               "sshd init must generate host key and .pub via /usr/bin/ssh-keygen")
+    sshd_cfg = require_file("etc/ssh/sshd_config")
+    if sshd_cfg:
+        ctext = open(sshd_cfg, encoding="utf-8").read()
+        expect("HostKey /etc/ssh/ssh_host_ed25519_key" in ctext,
+               "sshd_config must use /etc/ssh/ssh_host_ed25519_key")
+    require_symlink("usr/bin/ssh-keygen", "usr/libexec/ssh-keygen-openssh",
+                    executable=True)
+
+    syslog_view = require_file("www/luci-static/resources/view/status/syslog.js")
+    if syslog_view:
+        expect("LogreadBox" in open(syslog_view, encoding="utf-8").read(),
+               "LuCI System Log view must use LogreadBox")
+    status_menu = require_file("usr/share/luci/menu.d/luci-mod-status.json")
+    if status_menu:
+        mtext = open(status_menu, encoding="utf-8").read()
+        expect('"admin/status/logs/syslog"' in mtext and
+               '"path": "status/syslog"' in mtext,
+               "LuCI System Log menu entry missing")
+    syslog_acl = require_file("usr/share/rpcd/acl.d/luci-mod-status.json")
+    if syslog_acl:
+        atext = open(syslog_acl, encoding="utf-8").read()
+        expect('"/usr/libexec/syslog-wrapper"' in atext and '"exec"' in atext,
+               "LuCI System Log ACL must allow syslog-wrapper exec")
+    syslog_wrapper = require_file("usr/libexec/syslog-wrapper", executable=True)
+    if syslog_wrapper:
+        wtext = open(syslog_wrapper, encoding="utf-8").read()
+        expect("/sbin/logread -e ^" in wtext and "log_file=" in wtext,
+               "syslog-wrapper must read syslog RAM via /sbin/logread")
+    require_file("sbin/logd", executable=True)
+    require_symlink("sbin/logread", "usr/libexec/logread-ubox", executable=True)
+    require_symlink("usr/bin/logger", "bin/busybox", executable=True)
     rc_local = require_file("etc/rc.local")
     if rc_local:
         rtext = open(rc_local, encoding="utf-8").read()
