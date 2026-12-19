@@ -369,7 +369,7 @@ def main():
                "phase post180" in stext, "mx4dbg-snapshot finite schedule missing")
         expect(stext.count("log_ssh_hostkey") >= 3,
                "mx4dbg-snapshot must call log_ssh_hostkey at boot and post-boot snapshots")
-        expect('"/usr/bin/ssh-keygen"' in stext and
+        expect('MX4DBG_SSH_KEYGEN:-/usr/bin/ssh-keygen' in stext and
                'ssh_host_ed25519_key.pub' in stext and
                '-l -E sha256 -f "$pub"' in stext and
                'fp="unavailable"' in stext and
