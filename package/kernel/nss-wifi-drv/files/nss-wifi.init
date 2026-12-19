@@ -21,7 +21,10 @@ START=19
 USE_PROCD=1
 
 # Present from the start of a bring-up until the board has survived it.
-PENDING=/etc/nss-wifi.pending
+PENDING="${NSS_WIFI_PENDING:-/etc/nss-wifi.pending}"
+# Paths are overridable only for offline tests; production uses /sys and /proc.
+SYSFS="${NSS_WIFI_SYSFS:-/sys}"
+PROCFS="${NSS_WIFI_PROCFS:-/proc}"
 
 wifi_load_host() {
 	modprobe ath11k 2>/dev/null
@@ -30,7 +33,7 @@ wifi_load_host() {
 }
 
 start_service() {
-	local dev dir fw i param qcn want
+	local dev dir fw i param qcn ready want
 
 	[ "$(uci -q get nss-wifi.general.offload)" = "1" ] || {
 		wifi_load_host
@@ -46,22 +49,37 @@ start_service() {
 	# ath11k offloads the IPQ8074 and IPQ6018 radios and a QCN9074 beside
 	# them; elsewhere none would ever hand its rings over and the wait
 	# below would only delay the boot.
-	grep -qsE 'qcom,ipq(8074|6018)-wifi' /proc/device-tree/soc*/wifi@*/compatible || {
+	grep -qsE 'qcom,ipq(8074|6018)-wifi' ${PROCFS}/device-tree/soc*/wifi@*/compatible || {
 		wifi_load_host
 		return 0
 	}
 
 	# Marked before anything is tried, and cleared only once the board
 	# has survived the bring-up. A bring-up that hangs the board therefore
-	# costs one boot, not every boot after it.
-	echo "the last bring-up did not complete" > "$PENDING"
-	sync
+	# costs one boot, not every boot after it. If the marker cannot be
+	# created, stay on the host path and do not boot the NSS core.
+	if ! echo "the last bring-up did not complete" > "$PENDING"; then
+		logger -t nss-wifi "cannot create protection marker $PENDING, staying on the host path"
+		wifi_load_host
+		return 0
+	fi
+	if [ ! -e "$PENDING" ]; then
+		logger -t nss-wifi "cannot create protection marker $PENDING, staying on the host path"
+		wifi_load_host
+		return 0
+	fi
+	if ! sync; then
+		logger -t nss-wifi "cannot persist protection marker $PENDING, staying on the host path"
+		rm -f "$PENDING"
+		wifi_load_host
+		return 0
+	fi
 
 	modprobe nss-wifi-drv 2>/dev/null
 
 	# The radios are handed over below, so a board whose device tree
 	# describes no NSS core keeps them on the host path instead.
-	dir=$(ls -d /sys/kernel/debug/*.nss 2>/dev/null | head -1)
+	dir=$(ls -d ${SYSFS}/kernel/debug/*.nss 2>/dev/null | head -1)
 	[ -n "$dir" ] || {
 		logger -t nss-wifi "no NSS core to boot, staying on the host path"
 		rm -f "$PENDING"
@@ -74,22 +92,22 @@ start_service() {
 	# written here:
 	#   uci add_list nss-wifi.general.param='payloads=32768'
 	fw=$(uci -q get nss-wifi.general.firmware) &&
-		printf %s "$fw" > /sys/module/nss_wifi_drv/parameters/firmware
+		printf %s "$fw" > "${SYSFS}/module/nss_wifi_drv/parameters/firmware"
 	for param in $(uci -q get nss-wifi.general.param); do
-		echo "${param#*=}" > "/sys/module/nss_wifi_drv/parameters/${param%%=*}" 2>/dev/null &&
+		echo "${param#*=}" > "${SYSFS}/module/nss_wifi_drv/parameters/${param%%=*}" 2>/dev/null &&
 			logger -t nss-wifi "$param"
 	done
 
 	# A radio reads these when it probes, and the bus module is what
 	# probes one, so they are written between the two modprobes.
 	modprobe ath11k 2>/dev/null
-	if ! echo 1 > /sys/module/ath11k/parameters/nss_offload 2>/dev/null; then
+	if ! echo 1 > "${SYSFS}/module/ath11k/parameters/nss_offload" 2>/dev/null; then
 		logger -t nss-wifi "ath11k has no offload parameter, staying on the host path"
 		rm -f "$PENDING"
 		wifi_load_host
 		return 0
 	fi
-	echo 2 > /sys/module/ath11k/parameters/frame_mode 2>/dev/null
+	echo 2 > "${SYSFS}/module/ath11k/parameters/frame_mode" 2>/dev/null
 	modprobe ath11k_ahb 2>/dev/null
 	modprobe ath11k_pci 2>/dev/null
 
@@ -103,19 +121,33 @@ start_service() {
 	# is still probing hangs the board. A QCN9074 is one radio, and boots
 	# its own firmware first, so it finishes well after the SoC radios.
 	qcn=0
-	for dev in /sys/bus/pci/devices/*; do
+	for dev in ${SYSFS}/bus/pci/devices/*; do
+		[ -e "$dev/vendor" ] || continue
 		[ "$(cat "$dev/vendor"):$(cat "$dev/device")" = 0x17cb:0x1104 ] &&
 			qcn=$((qcn + 1))
 	done
+	ready=0
 	i=0
-	while [ $i -lt 60 ]; do
-		want=$(ls -d /sys/bus/platform/drivers/ath11k/*/ieee80211/phy* 2>/dev/null | wc -l)
-		[ "$want" -gt 0 ] &&
-			[ "$(dmesg | grep -c 'nss-wifi-drv: radio')" -ge $((want + qcn)) ] && break
+	while [ "$i" -lt 60 ]; do
+		want=$(ls -d ${SYSFS}/bus/platform/drivers/ath11k/*/ieee80211/phy* 2>/dev/null | wc -l)
+		if [ "$want" -gt 0 ] &&
+		   [ "$(dmesg | grep -c 'nss-wifi-drv: radio')" -ge $((want + qcn)) ]; then
+			ready=1
+			break
+		fi
 		sleep 1
 		i=$((i + 1))
 	done
+	if [ "$ready" -ne 1 ]; then
+		logger -t nss-wifi "radios not ready after timeout; not booting NSS core (protection marker kept)"
+		return 0
+	fi
 	sleep 3
+
+	[ -e "$PENDING" ] || {
+		logger -t nss-wifi "protection marker missing, not booting NSS core"
+		return 0
+	}
 
 	echo 1 > "$dir/boot" || {
 		echo "the NSS core would not boot" > "$PENDING"

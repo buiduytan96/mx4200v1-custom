@@ -138,6 +138,7 @@ def main():
         ("lib/libustream-ssl.so", False),
         ("lib/upgrade/keep-apk-conffiles.sh", False),
         ("sbin/sysupgrade", False),
+        ("lib/upgrade/platform.sh", False),
         ("lib/firmware/qca-nss0-retail-12.5.bin", False),
         ("lib/firmware/qca-nss0-retail-11.4.bin", False),
         ("lib/firmware/qca-nss0-retail.bin", False),
@@ -281,6 +282,24 @@ def main():
         expect("keep_apk_conffiles()" in htext and
                "append sysupgrade_init_conffiles keep_apk_conffiles" in htext,
                "keep-apk-conffiles.sh hook is incomplete")
+
+    # Upgrade safety and NSS Wi-Fi timeout guards must be in the built rootfs.
+    platform = require_file("lib/upgrade/platform.sh")
+    if platform:
+        ptext = open(platform, encoding="utf-8").read()
+        expect("failed to read boot_part from U-Boot environment" in ptext and
+               "invalid boot_part" in ptext and
+               "failed to write U-Boot environment update list" in ptext and
+               "mktemp" in ptext and
+               'linksys_mx_pre_upgrade "$1" || return 1' in ptext,
+               "platform.sh linksys upgrade guards missing")
+    nss_init = require_file("etc/init.d/nss-wifi")
+    if nss_init:
+        ntext = open(nss_init, encoding="utf-8").read()
+        expect("radios not ready after timeout" in ntext and
+               "not booting NSS core" in ntext and
+               "cannot create protection marker" in ntext,
+               "nss-wifi.init timeout/marker guards missing")
 
     if errors:
         print("rootfs verification FAILED:", file=sys.stderr)

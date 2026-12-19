@@ -149,10 +149,15 @@ rm -rf "$tmp/rootfs"
 "$UNSQUASHFS" -no-progress -d "$tmp/rootfs" "$KDIR/root" >"$tmp/unsquashfs.log" 2>&1 ||
 	{ cat "$tmp/unsquashfs.log" >&2; fail "unsquashfs failed"; }
 sh -n "$tmp/rootfs/lib/upgrade/keep-apk-conffiles.sh" || fail "keep-apk-conffiles.sh syntax invalid"
+cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.init" ||
+	fail "rootfs nss-wifi.init does not match packaged source"
+cmp -s "$tmp/rootfs/lib/upgrade/platform.sh" "$ROOT/target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh" ||
+	fail "rootfs platform.sh does not match packaged source"
 python3 "$ROOT/scripts/mx4200v1-custom/verify-rootfs.py" "$tmp/rootfs" "$metadata_revision"
 
-# Offline tests for overlay/verifier consistency and UCI comment handling.
+# Offline tests for overlay/verifier consistency, UCI comments, upgrade and nss-wifi.
 bash "$ROOT/scripts/mx4200v1-custom/verify-defaults.sh"
+bash "$ROOT/scripts/mx4200v1-custom/verify-mocks.sh"
 
 [[ -f "$ROOT/build.log" ]] && cp -f "$ROOT/build.log" "$STAGE/build.log"
 

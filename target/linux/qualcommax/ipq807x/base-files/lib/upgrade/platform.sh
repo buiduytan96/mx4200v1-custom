@@ -1,7 +1,7 @@
 PART_NAME=firmware
 REQUIRE_IMAGE_METADATA=1
 
-RAMFS_COPY_BIN='fw_printenv fw_setenv head seq'
+RAMFS_COPY_BIN='fw_printenv fw_setenv head seq mktemp'
 RAMFS_COPY_DATA='/etc/fw_env.config /var/lock/fw_printenv.lock'
 
 xiaomi_initramfs_prepare() {
@@ -109,41 +109,65 @@ tplink_do_upgrade() {
 }
 
 linksys_mx_pre_upgrade() {
-	local setenv_script="/tmp/fw_env_upgrade"
+	local boot_part boot_part_ready auto_recovery setenv_script
+
+	boot_part="$(fw_printenv -n boot_part)" || {
+		echo "failed to read boot_part from U-Boot environment" >&2
+		return 1
+	}
+	case "$boot_part" in
+	1|2) ;;
+	*)
+		echo "invalid boot_part '$boot_part' (expected 1 or 2)" >&2
+		return 1
+		;;
+	esac
+
+	setenv_script="$(umask 077; mktemp "${TMPDIR:-/tmp}/fw_env_upgrade.XXXXXX")" || {
+		echo "failed to create U-Boot environment update script" >&2
+		return 1
+	}
 
 	CI_UBIPART="rootfs"
-	boot_part="$(fw_printenv -n boot_part)"
-	if [ -n "$UPGRADE_OPT_USE_CURR_PART" ]; then
-		if [ "$boot_part" -eq "2" ]; then
+	if [ -n "${UPGRADE_OPT_USE_CURR_PART:-}" ]; then
+		if [ "$boot_part" = "2" ]; then
 			CI_KERNPART="alt_kernel"
 			CI_UBIPART="alt_rootfs"
 		fi
-	else
-		if [ "$boot_part" -eq "1" ]; then
-			echo "boot_part 2" >> $setenv_script
-			CI_KERNPART="alt_kernel"
-			CI_UBIPART="alt_rootfs"
-		else
-			echo "boot_part 1" >> $setenv_script
+	elif [ "$boot_part" = "1" ]; then
+		CI_KERNPART="alt_kernel"
+		CI_UBIPART="alt_rootfs"
+	fi
+
+	# Missing optional variables are written below; an unreadable environment
+	# will still fail at fw_setenv and abort without touching flash.
+	boot_part_ready="$(fw_printenv -n boot_part_ready 2>/dev/null || true)"
+	auto_recovery="$(fw_printenv -n auto_recovery 2>/dev/null || true)"
+
+	{
+		if [ -z "${UPGRADE_OPT_USE_CURR_PART:-}" ]; then
+			if [ "$boot_part" = "1" ]; then
+				echo "boot_part 2"
+			else
+				echo "boot_part 1"
+			fi
 		fi
-	fi
+		[ "$boot_part_ready" = "3" ] || echo "boot_part_ready 3"
+		[ "$auto_recovery" = "yes" ] || echo "auto_recovery yes"
+	} > "$setenv_script" || {
+		echo "failed to write U-Boot environment update list" >&2
+		rm -f "$setenv_script"
+		return 1
+	}
 
-	boot_part_ready="$(fw_printenv -n boot_part_ready)"
-	if [ "$boot_part_ready" -ne "3" ]; then
-		echo "boot_part_ready 3" >> $setenv_script
-	fi
-
-	auto_recovery="$(fw_printenv -n auto_recovery)"
-	if [ "$auto_recovery" != "yes" ]; then
-		echo "auto_recovery yes" >> $setenv_script
-	fi
-
-	if [ -f "$setenv_script" ]; then
-		fw_setenv -s $setenv_script || {
-			echo "failed to update U-Boot environment"
+	if [ -s "$setenv_script" ]; then
+		if ! fw_setenv -s "$setenv_script"; then
+			echo "failed to update U-Boot environment" >&2
+			rm -f "$setenv_script"
 			return 1
-		}
+		fi
 	fi
+	rm -f "$setenv_script"
 }
 
 platform_check_image() {
@@ -230,13 +254,13 @@ platform_do_upgrade() {
 	linksys,mx4200v1|\
 	linksys,mx4200v2|\
 	linksys,mx4300)
-		linksys_mx_pre_upgrade "$1"
+		linksys_mx_pre_upgrade "$1" || return 1
 		remove_oem_ubi_volume squashfs
 		nand_do_upgrade "$1"
 		;;
 	linksys,mx5300|\
 	linksys,mx8500)
-		linksys_mx_pre_upgrade "$1"
+		linksys_mx_pre_upgrade "$1" || return 1
 		remove_oem_ubi_volume ubifs
 		nand_do_upgrade "$1"
 		;;
