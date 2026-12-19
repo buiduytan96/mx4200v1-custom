@@ -1,6 +1,6 @@
 # MX4200v1 custom build (OpenWrt ppe-nss)
 
-Fork local của [JuliusBairaktaris/openwrt-ppe-nss](https://github.com/JuliusBairaktaris/openwrt-ppe-nss), nhánh riêng `mx4200v1-custom`. Chỉ build một ảnh sysupgrade cho `linksys_mx4200v1` (512 MB RAM, khe kernel 6 MiB), không factory/initramfs, không flash router.
+Fork local của [JuliusBairaktaris/openwrt-ppe-nss](https://github.com/JuliusBairaktaris/openwrt-ppe-nss), nhánh riêng `mx4200v1-custom`. `dist/` chỉ xuất một ảnh sysupgrade cho `linksys_mx4200v1` (512 MB RAM, khe kernel 6 MiB); không xuất factory/initramfs, không flash router. OpenWrt target vẫn sinh thêm `*-squashfs-factory.bin` trong `bin/`, nhưng verifier chỉ chấp nhận và xuất đúng một ảnh `*-squashfs-sysupgrade.bin`.
 
 ## Nguồn pinned
 
@@ -21,16 +21,27 @@ Fork local của [JuliusBairaktaris/openwrt-ppe-nss](https://github.com/JuliusBa
 - **Nhóm kernel**: theo đúng `ipq807x-6m-kernel`: `CONFIG_KERNEL_CC_STACKPROTECTOR_REGULAR=y`, STRONG tắt, `CONFIG_KERNEL_RUST` tắt, `zram-swap` + device package `zram-swap` (zram v1, package gốc trong cây).
 - **PPE wired**: giữ target qualcommax/ipq807x, `kmod-nft-offload` và `/etc/uci-defaults/99-flow-offload` của target bật `flow_offloading` + `flow_offloading_hw`.
 - **PPE QoS**: `qca-ppe-qos`, `luci-app-qca-ppe-qos`, `tc-tiny`, đầy đủ kmod sched/act, `dcb`, `devlink`, `ethtool-full`, `CONFIG_KERNEL_DCB=y`. Cấu hình gói mặc định bật classifier và chỉ bật rule DNS mẫu.
-- **NSS Wi-Fi**: `kmod-nss-wifi-drv`, `CONFIG_ATH11K_NSS_WIFI=y`, firmware NSS 12.5 + 11.4 (boot 12.5). Giữ nguyên stack ath11k/NSS gốc Julius; **không** ghép PR #24254 (tham chiếu dry-run độc lập ghi 951 lỗi `core.c`/`dp_rx.c` trên backports 7.2).
-- **LuCI HTTPS**: `luci`, `luci-ssl-openssl`, `uhttpd` với HTTPS; overlay first-boot đặt `uhttpd.main.redirect_https='1'` một lần (có marker UCI).
-- **SQM CAKE**: `sqm-scripts` (fork PPE-aware) + `luci-app-sqm`. Queue mặc định tắt; overlay first-boot đổi queue stock chưa sửa từ `piece_of_cake.qos` sang `ppe_cake.qos`, `qdisc='cake'`, vẫn `enabled='0'`. Không đè queue người dùng đã chỉnh.
-- **zram v1**: `CONFIG_PACKAGE_zram-swap=m` + `zram-swap` trong device packages; `kmod-zram` được kéo theo.
+- **NSS Wi-Fi**: `kmod-nss-wifi-drv`, `CONFIG_ATH11K_NSS_WIFI=y`, firmware NSS 12.5 + 11.4 (boot 12.5). Giữ nguyên stack ath11k/NSS gốc Julius; **không** ghép PR #24254 (tham chiếu dry-run độc lập ghi 951 lỗi `core.c`/`dp_rx.c` trên backports 7.2). Không cấu hình WiFi mở: rootfs không có `/etc/config/wireless`, không tự bật radio/WiFi.
+- **Timeout bring-up NSS**: `nss-wifi.init` giữ timer 60×1 s + 3 s và cửa sổ marker 120 s như cũ. Nếu hết hạn chờ radio chưa sẵn sàng, không ghi `$dir/boot`, giữ `/etc/nss-wifi.pending` và log lý do; không ép reset hay đổi đường dữ liệu khi đang chạy. Marker phải tạo và `sync` thành công trước khi load `nss-wifi-drv`/boot core; nếu không tạo được marker thì log và đi đường host, không load core.
+- **LuCI HTTPS**: `luci`, `luci-ssl-openssl`, `uhttpd` với HTTPS. Rootfs stock có `list listen_https 0.0.0.0:443` / `[::]:443`, `cert /etc/uhttpd.crt`, `key /etc/uhttpd.key`, `redirect_https 0`; overlay first-boot đặt `uhttpd.main.redirect_https='1'` một lần (marker UCI) và chỉ đánh marker sau khi commit UCI thành công. Ảnh có `openssl-util` + `libustream-openssl20201210`; `/etc/init.d/uhttpd` tự sinh cert self-signed lần đầu qua `/usr/bin/openssl`, ảnh không nhúng cert/key.
+- **SQM CAKE**: `sqm-scripts` (fork PPE-aware) + `luci-app-sqm`. Config feed thực tế có đúng queue tên `eth1`, `enabled='0'`, `interface='eth1'`, `qdisc='cake'`, `script='piece_of_cake.qos'`. Overlay first-boot chỉ đổi `sqm.eth1` khi vẫn là queue stock chưa sửa: sang `ppe_cake.qos`, `qdisc='cake'`, giữ `enabled='0'`, cập nhật `interface` theo `network.wan.device` (bỏ phần VLAN). Verifier bắt buộc đúng section tên `eth1`, không chấp nhận queue đầu tiên bất kỳ; offline tests kiểm tra cả trường hợp user đã sửa queue.
+- **zram v1**: `CONFIG_PACKAGE_zram-swap=m` + `zram-swap` trong device packages; `kmod-zram` được kéo theo. Ảnh thực tế có `/etc/init.d/zram` và `/lib/modules/7.3.9/zram.ko`; xác minh bằng APK database trong rootfs.
 - **adblock-fast nhẹ**: `adblock-fast` 1.2.4 + `luci-app-adblock-fast`; `enabled='0'`, toàn bộ danh sách mẫu `enabled='0'`, không bật list nào.
-- **PBR**: `pbr` 1.2.4 + `luci-app-pbr`, phụ thuộc `ip-full`, `jshn`, `ucode`, `nftables-json`; `enabled='0'`, mọi include/policy/dns_policy mẫu `enabled='0'`.
+- **PBR**: `pbr` 1.2.4 + `luci-app-pbr`, phụ thuộc `ip-full`, `jshn`, `ucode`, `nftables-json`; `enabled='0'`, mọi include/policy/dns_policy mẫu `enabled='0'`. SQM/PBR/adblock-fast đều để tắt cho tới khi biết uplink/đo tốc độ.
 - **Không thêm BCP38** (bỏ `luci-app-bcp38` khỏi base builder) và không áp dụng `999-QOL_config` của builder (không tự đặt firewall WAN DROP, NTP server, DHCP option 42, BCP38).
-- **Không mật khẩu mặc định**: không có `/etc/shadow` riêng, không đặt mật khẩu; root giữ hành vi stock OpenWrt (chưa có mật khẩu cho tới khi người dùng đặt). Không nhúng secret, khóa, hay cấu hình router riêng.
-- **Nhãn riêng**: `DISTRIB_ID='OpenWrt-MX4200v1-Custom'`, `DISTRIB_RELEASE='custom-1.0'`, tên ảnh `openwrt-mx4200v1-custom-qualcommax-ipq807x-linksys_mx4200v1-squashfs-sysupgrade.bin`. Metadata sysupgrade giữ `supported_devices:["linksys,mx4200v1"]`, `compat_version:"1.0"`, target/board gốc.
+- **Không mật khẩu nhúng sẵn / luồng quản trị LAN**: ảnh không có `/etc/shadow` riêng và không đặt mật khẩu root. Rootfs giữ đúng stock `/etc/shadow`: `root:::0:99999:7:::` (field mật khẩu rỗng). `/etc/config/rpcd` có `login root` với `password '$p$root'`; rpcd đọc shadow rỗng nên **LuCI cho phép đăng nhập `root` với mật khẩu trống trên LAN ở lần boot đầu** cho tới khi quản trị viên đặt mật khẩu — đây là hành vi khởi tạo stock OpenWrt, không phải mật khẩu do ảnh đặt. Firewall stock: zone `lan` input ACCEPT, zone `wan` input REJECT; board network đặt LAN `lan1 lan2 lan3`, WAN `wan`; mặc định LAN `192.168.1.1`. Quy trình: cắm LAN, vào `https://192.168.1.1` (HTTP tự chuyển HTTPS sau overlay, cert self-signed), đăng nhập `root` mật khẩu trống rồi **đặt mật khẩu mạnh ngay lập tức**, không nối WAN/uplink trước khi đặt mật khẩu.
+- **OpenSSH mặc định**: ảnh chỉ cài `openssh-server`/`openssh-keygen` (không cài dropbear). `/etc/ssh/sshd_config` trong ảnh chỉ có active directive `Include /etc/ssh/sshd_config.d/*.conf`; không có drop-in bật root/password rỗng. Theo mặc định upstream OpenSSH: `PermitRootLogin prohibit-password`, `PermitEmptyPasswords no` — **không đăng nhập root SSH bằng mật khẩu rỗng**. Không có khóa SSH được nhúng sẵn. (Nhánh failsafe preinit stock `sshd.failsafe` chỉ chạy sshd tạm với root/empty khi vào failsafe, không phải boot thường.)
+- **Nhãn riêng**: `DISTRIB_ID='OpenWrt-MX4200v1-Custom'`, `DISTRIB_RELEASE='custom-1.0'`, tên ảnh `openwrt-mx4200v1-custom-qualcommax-ipq807x-linksys_mx4200v1-squashfs-sysupgrade.bin`. Metadata sysupgrade giữ `supported_devices:["linksys,mx4200v1"]`, `compat_version:"1.0"`, target/board gốc; `/etc/openwrt_version` là `%C` (fallback revision), verifier so với `DISTRIB_REVISION` và metadata revision, không so nhầm với `custom-1.0`.
 - **Bỏ khỏi builder**: `CONFIG_ALL_KMODS`, `CONFIG_ALL_NONSHARED`, ImageBuilder, `ppe-update` (không có feed phát hành để tự update), `luci-app-bcp38`.
+
+## An toàn nâng cấp Linksys (chỉ từ lần nâng cấp sau khi custom đã chạy)
+
+`target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh`:
+
+- `linksys_mx_pre_upgrade` đọc `fw_printenv -n boot_part`, kiểm tra exit code; chỉ chấp nhận đúng `1` hoặc `2`, mọi lỗi đọc/giá trị khác (rỗng, 0, 3, chữ, 01, nhiều token) đều return 1 trước khi ghi env.
+- Danh sách cập nhật U-Boot env tạo bằng `mktemp "${TMPDIR:-/tmp}/fw_env_upgrade.XXXXXX"` với `umask 077`; lỗi tạo/ghi danh sách hoặc lỗi `fw_setenv` đều return 1 và xóa file tạm; không tái sử dụng `/tmp/fw_env_upgrade` cũ. `RAMFS_COPY_BIN` có thêm `mktemp`.
+- Caller `platform_do_upgrade` dùng `linksys_mx_pre_upgrade "$1" || return 1` trước `remove_oem_ubi_volume` và `nand_do_upgrade` cho `linksys,mx4200v1`, `mx4200v2`, `mx4300`, `mx5300`, `mx8500`. Khi pre-upgrade lỗi, không xóa volume OEM và không ghi flash.
+- **Phạm vi**: logic này chỉ có tác dụng khi ảnh custom đã chạy và người dùng nâng cấp lần sau (sysupgrade thực thi `platform.sh` của hệ đang chạy). Lần flash đầu từ firmware official/stock dùng `platform.sh` gốc của bản đang chạy, nên các guard này **không bảo vệ lần flash đầu từ official**.
 
 ## Build và kiểm chứng
 
@@ -41,15 +52,21 @@ Yêu cầu môi trường Linux có `gawk`, GNU `wget`, các gói host OpenWrt t
 bash scripts/mx4200v1-custom/build.sh
 ```
 
-Luồng: `prepare.sh` (pinned feeds, `feeds update/install`, `make defconfig`, `verify-config.sh`, copy `custom-rootfs/` vào `files/`) rồi `make -j$(nproc)`, rồi `verify-artifacts.sh`:
+Luồng: `prepare.sh` (pinned feeds, `feeds update/install`, `make defconfig`, `verify-config.sh`, copy `custom-rootfs/` vào `files/` mà không xóa file khác trong `files/`) rồi `make -j$(nproc)`, rồi `verify-artifacts.sh`:
 
-- đúng một ảnh `*-squashfs-sysupgrade.bin`, đúng tên nhãn riêng;
+- đúng một ảnh `*-squashfs-sysupgrade.bin` trong target output, đúng tên nhãn riêng;
 - SHA-256 khớp `sha256sums` của OpenWrt;
 - kernel FIT tách từ tar sysupgrade: magic `d00dfeed`, kích thước `<= 6291456` byte (ghi rõ headroom và so với mốc tham chiếu 6.149.008 byte);
-- metadata trailer `fwtool`: bản 1.1, compat 1.0, `supported_devices=["linksys,mx4200v1"]`, nhãn custom;
-- `config.buildinfo` giữ đúng nhóm 6m + các gói bắt buộc;
-- rootfs squashfs: đủ service/firmware/LuCI menu, NSS 12.5 bật, PPE QoS bật, SQM CAKE disabled, adblock-fast/PBR disabled, không có hash mật khẩu root;
-- `dist/` chứa ảnh, `SHA256SUMS`, `sysupgrade-metadata.json`, `config.buildinfo`, manifest, `profiles.json`, `build.log`, `verify-artifacts.log`.
+- metadata trailer `fwtool`: bản 1.1, compat 1.0, `supported_devices=["linksys,mx4200v1"]`, nhãn custom, revision khớp `/etc/openwrt_version`/`DISTRIB_REVISION` trong rootfs;
+- symbol kiểm trên `.config` đầy đủ; `config.buildinfo` (diffconfig) được giữ làm bằng chứng, không dùng làm nguồn symbol;
+- rootfs squashfs: đủ service/firmware/LuCI menu, NSS 12.5 bật, PPE QoS bật, SQM/CAKE disabled, adblock-fast/PBR disabled, shadow root rỗng stock, OpenSSH không bật root/password rỗng, rpcd `$p$root`, listener HTTPS là list/option thật (không chấp nhận dòng comment), cert/key paths đúng, `keep-apk-conffiles.sh` hợp lệ và có hook `append sysupgrade_init_conffiles keep_apk_conffiles`;
+- gói thật kiểm trên `/lib/apk/db/installed` trong rootfs (gồm cả `zram-swap`, `kmod-zram`, `ipq-wifi-linksys_mx4200`, `kmod-hci-uart`, `kmod-leds-pca963x`, `openssh-server`, `openssl-util`, `libustream-openssl20201210`, LuCI/NSS/PPE/PBR/adblock/SQM). Lưu ý: manifest trong `bin/` do OpenWrt sinh từ rootfs nền nên thiếu các per-device extra package; verifier giữ manifest làm bằng chứng nhưng kiểm gói thật từ APK database của rootfs;
+- `cmp` xác nhận `/etc/init.d/nss-wifi` và `/lib/upgrade/platform.sh` trong rootfs trùng byte với nguồn được đóng gói;
+- offline tests chạy trong verifier: `verify-defaults.sh` (overlay chỉ sửa `sqm.eth1`, không đánh marker khi commit lỗi, giữ queue user đã sửa, parser UCI bỏ comment/list đúng), `tests/upgrade-mock.sh` (2 slot, giữ slot, lỗi đọc/giá trị/`fw_setenv`/tạo danh sách/`mktemp`, file tạm cũ, caller dừng trước `remove_oem_ubi_volume`/`nand_do_upgrade`), `tests/nss-wifi-mock.sh` (timeout giữ marker không boot core, ready boot sau marker, lỗi tạo marker không load nss-wifi-drv);
+- `verify-artifacts.sh` và `verify-rootfs.py` chỉ publish `dist/` sau khi mọi kiểm tra pass; nếu fail giữ nguyên `dist/` cũ và ghi log lỗi ra `dist.failed.log`;
+- `dist/` chứa ảnh, `SHA256SUMS`, `sysupgrade-metadata.json`, `config.buildinfo`, manifest, `profiles.json`, `sha256sums`, `build.log`, `verify-artifacts.log`.
+
+Ghi chú môi trường build WSL: script `build.sh` lọc PATH bỏ entry có khoảng trắng/tương đối (tránh `rules.mk` tách sai) và dùng wrapper `scripts/mx4200v1-custom/curl-wsl.sh` gọi `curl.exe -6` trên Windows khi có, fallback curl thường; mirror GNU đặt `https://ftp.fau.de/gnu` rồi `https://ftp.gnu.org/gnu`; mọi lượt tải có timeout hữu hạn và OpenWrt vẫn xác minh hash từng gói. `binutils-2.46.1.tar.xz` lấy từ cache sau khi xác minh SHA-256 `e127a709cba24c76de8936cb7083dd768f28cd37eb010492e2f19b71eb1294e4`. Không vô hiệu xác minh hash.
 
 GitHub Actions: `.github/workflows/custom-mx4200v1.yml`, chỉ `workflow_dispatch`, không secret, không release/publish, upload artifact `dist/` (giữ 14 ngày). Workflow chưa chạy trên GitHub vì fork chưa publish.
 
@@ -57,14 +74,32 @@ Reproducibility: nguồn và feed pinned, `SOURCE_DATE_EPOCH=1797642806` (thời
 
 ## Kiểm chứng local
 
-**BUILD_EVIDENCE_PLACEHOLDER**
+- **Môi trường**: WSL Debian 13 (trixie), user thường `taan`, 16 jobs, `SOURCE_DATE_EPOCH=1797642806`. Build incremental từ cây đã có cache, không clean, không build trùng. Build lần đầu dừng ở `package/install` do PATH WSL có entry khoảng trắng; đã xử lý bằng sanitize PATH trong `build.sh` (commit `388d90112c`) rồi build tiếp incremental đến `VERIFY OK`.
+- **Commit code tạo ảnh**: `69df23a30b` (`mx4200v1-custom`, trên nền fork `68d3fa791b`). Ảnh và metadata ghi revision `r0+39714-69df23a30b`. Commit tài liệu sau đó chỉ sửa `MX4200V1-CUSTOM.md`; ảnh cuối khớp code commit `69df23a30b`.
+- **Ảnh xuất riêng trên Windows** (không ghi đè ảnh gốc):
+  - `E:\wifi-free-blan\firmware\candidates\mx4200v1-custom-69df23a30b\openwrt-mx4200v1-custom-qualcommax-ipq807x-linksys_mx4200v1-squashfs-sysupgrade.bin`
+  - kích thước: `22436135` byte; SHA-256: `b8628aab594c53e2d6ae1753cf717b2a770cece76fede908b5be64a6cc1afecd`.
+  - `sha256sum -c SHA256SUMS` trong thư mục xuất: OK (ảnh, `config.buildinfo` `c765c9111227822065eff665743afdccb9b3be997e617de5c5eeb06bdbb5fb96`, `sysupgrade-metadata.json` `74adbb9bb92615f1bf197b55ec97cac357271d50e50b434a07d05510e8cbb22f`). Ảnh gốc `E:\wifi-free-blan\firmware\openwrt-25.12.6-qualcommax-ipq807x-linksys_mx4200v1-squashfs-factory.bin` `14944256` byte không bị ghi đè (SHA-256 `1a9d39480c0e2ee5dacfea791564d29d2d96787530b9119f8e2c6b59061cf575`).
+- **Kết quả `verify-artifacts.sh`**:
+  - `image name OK: openwrt-mx4200v1-custom-qualcommax-ipq807x-linksys_mx4200v1-squashfs-sysupgrade.bin`
+  - `sha256 OK: b8628aab594c53e2d6ae1753cf717b2a770cece76fede908b5be64a6cc1afecd`
+  - `FIT kernel OK: 5957480 bytes; limit 6291456; headroom 333976; reference 6149008; delta -191528`, magic `d00dfeed`.
+  - metadata: `metadata_version 1.1`, `compat_version 1.0`, `supported_devices ["linksys,mx4200v1"]`, `dist OpenWrt-MX4200v1-Custom`, `version custom-1.0`, `target qualcommax/ipq807x`, `board linksys_mx4200v1`, `revision r0+39714-69df23a30b`.
+  - `full .config symbols OK; config.buildinfo kept as evidence`.
+  - `rootfs apk database` có đủ gói bắt buộc; `rootfs verification OK: NSS 12.5, PPE QoS, CAKE+SQM overlay, LuCI HTTPS overlay`; `rootfs auth defaults OK: stock empty root shadow (LAN LuCI first-boot setup), OpenSSH root password/empty-password login disabled`; `rootfs optional services default off: adblock-fast=0, pbr=0, sqm=0`.
+  - `UCI comment/list parser OK`; `OFFLINE DEFAULTS OK`; `UPGRADE MOCK OK: slots, preserve-slot, invalid/read/write/mktemp errors, stale file, caller stop`; `NSS-WIFI MOCK OK: timeout keeps marker and skips core boot; ready boots after marker; marker failure stays safe`.
+  - `VERIFY OK`; `dist/verify-artifacts.log` và `dist/build.log` lưu toàn bộ log.
+- **Kiểm tra rootfs thực tế**: `/etc/shadow` root field rỗng (`root:::0:99999:7:::`); `/etc/config/rpcd` root login `$p$root`; `/etc/ssh/sshd_config` chỉ active `Include` (không drop-in bật root/password rỗng); `libustream-openssl20201210`, `openssl-util`, `openssh-server`, `openssh-keygen` có trong APK database; `/lib/upgrade/keep-apk-conffiles.sh` tồn tại, `sh -n` OK, đăng ký `append sysupgrade_init_conffiles keep_apk_conffiles` (sourced bởi `include /lib/upgrade` trong `sysupgrade`); `/etc/config/sqm` stock đúng queue `eth1`, `enabled 0`, `qdisc cake`, `script piece_of_cake.qos`; `/etc/config/uhttpd` listener HTTPS thật, `redirect_https 0` trước overlay; không có `/etc/config/wireless`.
 
 ## Rủi ro và giới hạn
 
-- Chưa flash hay chạy trên router thật; mọi kiểm chứng là tĩnh/build host. Cần test thực tế trước khi dùng thường xuyên.
+- Chưa flash hay chạy trên router thật; mọi kiểm chứng là tĩnh/build host/offline mock. Cần test thực tế trước khi dùng thường xuyên.
+- **Lần flash đầu từ official/stock không được bảo vệ bởi logic upgrade mới** trong `platform.sh`; logic `linksys_mx_pre_upgrade` (kiểm `boot_part`, lỗi env/`fw_setenv`, dừng trước `remove_oem_ubi_volume`/`nand_do_upgrade`) chỉ dùng từ lần nâng cấp sau khi ảnh custom đã chạy.
+- **Quản trị lần đầu qua LAN**: ảnh stock để shadow root rỗng nên LuCI/rpcd chấp nhận `root` + mật khẩu trống trên LAN cho tới khi đặt mật khẩu; firewall stock chặn input từ WAN nhưng không nối WAN/uplink trước khi đặt mật khẩu mạnh. OpenSSH mặc định không cho đăng nhập root bằng mật khẩu rỗng (`PermitRootLogin prohibit-password`, `PermitEmptyPasswords no`), không có khóa SSH nhúng sẵn. Failsafe boot stock có sshd tạm cho phép root/empty cục bộ.
+- LuCI HTTPS dùng cert self-signed sinh lần đầu; trình duyệt sẽ cảnh báo cho tới khi thay cert hoặc tin cậy cert. HTTP được chuyển sang HTTPS sau overlay first-boot.
 - PBR + PPE hardware flow offload: build và cài đặt tương thích, nhưng chưa xác minh runtime khi bật PBR cùng flowtable offload; mặc định tắt để tránh xung đột. Bật PBR cần kiểm tra lại rule/nftset và offload.
-- SQM mặc định tắt và dùng `ppe_cake.qos`; cần đặt đúng tốc độ upload/download trước khi bật. Nếu người dùng đã có queue SQM riêng thì overlay không sửa.
-- Root SSH stock OpenWrt có thể đăng nhập bằng mật khẩu rỗng cho tới khi đặt mật khẩu/khóa; đây là hành vi stock, không phải mật khẩu do ảnh tự đặt. Đặt mật khẩu ngay sau khi flash.
+- SQM mặc định tắt và dùng `ppe_cake.qos`; cần đặt đúng tốc độ upload/download trước khi bật. Nếu người dùng đã có queue SQM riêng thì overlay không sửa. Giữ SQM/PBR/adblock-fast tắt cho tới khi biết uplink/đo được tốc độ.
 - Không kèm cơ chế tự cập nhật `ppe-update`; cập nhật thủ công bằng ảnh sysupgrade mới. Metadata tương thích `linksys,mx4200v1` và giữ config khi sysupgrade, nhưng không có bảo đảm downgrade/rollback ngoài recovery hiện có.
 - Không ghép PR #24254; mọi thay đổi driver ath11k/NSS về sau nằm ngoài phạm vi build này.
 - Ảnh không ký firmware (`CONFIG_SIGN_FIRMWARE` không bật); chuỗi tin cậy dựa vào SHA-256 và nguồn pinned.
+- `bin/*.manifest` của OpenWrt thiếu per-device extra package (như `zram-swap`, `kmod-zram`, `ipq-wifi-linksys_mx4200`); bằng chứng gói thật là APK database trong rootfs, đã được verifier kiểm.
