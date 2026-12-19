@@ -147,6 +147,7 @@ rm -rf "$tmp/rootfs"
 sh -n "$tmp/rootfs/lib/upgrade/keep-apk-conffiles.sh" || fail "keep-apk-conffiles.sh syntax invalid"
 sh -n "$tmp/rootfs/lib/mx4dbg.sh" || fail "mx4dbg.sh syntax invalid"
 sh -n "$tmp/rootfs/usr/sbin/mx4dbg-snapshot" || fail "mx4dbg-snapshot syntax invalid"
+sh -n "$tmp/rootfs/etc/init.d/mx4dbg" || fail "mx4dbg init service syntax invalid"
 
 # Debug markers must exist in the compiled kernel/modules, not only sources.
 VMLINUX=$(find "$ROOT/build_dir" -path '*/linux-qualcommax_ipq807x/linux-*/vmlinux' -type f -print -quit)
@@ -188,6 +189,10 @@ cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/file
 	fail "rootfs nss-wifi.init does not match packaged source"
 cmp -s "$tmp/rootfs/lib/upgrade/platform.sh" "$ROOT/target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh" ||
 	fail "rootfs platform.sh does not match packaged source"
+[[ ! -e "$ROOT/custom-rootfs/etc/rc.local" ]] ||
+	fail "debug overlay must not ship etc/rc.local"
+cmp -s "$tmp/rootfs/etc/init.d/mx4dbg" "$ROOT/custom-rootfs/etc/init.d/mx4dbg" ||
+	fail "rootfs mx4dbg init service does not match overlay source"
 python3 "$ROOT/scripts/mx4200v1-custom/verify-rootfs.py" "$tmp/rootfs" "$metadata_revision"
 
 # Offline tests for overlay/verifier consistency, UCI comments, upgrade and nss-wifi.

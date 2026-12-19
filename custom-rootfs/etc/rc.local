@@ -1,4 +1,0 @@
-# MX4DBG debug hook (debug branch only; remove this file to restore stock rc.local).
-# Keep the stock rc.local behavior: run once at the end of init, never fail boot.
-[ -x /usr/sbin/mx4dbg-snapshot ] && /usr/sbin/mx4dbg-snapshot boot >/dev/null 2>&1 || true
-exit 0

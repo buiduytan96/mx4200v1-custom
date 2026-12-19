@@ -7,3 +7,4 @@ bash "$ROOT/scripts/mx4200v1-custom/tests/upgrade-mock.sh" \
 bash "$ROOT/scripts/mx4200v1-custom/tests/nss-wifi-mock.sh" \
 	"$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.init"
 bash "$ROOT/scripts/mx4200v1-custom/tests/mx4dbg-mock.sh"
+bash "$ROOT/scripts/mx4200v1-custom/tests/rc-local-restore-mock.sh"

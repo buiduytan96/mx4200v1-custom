@@ -50,4 +50,9 @@ chmod 0755 files/etc/uci-defaults/99-mx4200v1-custom
 if [[ -f files/usr/sbin/mx4dbg-snapshot ]]; then
 	chmod 0755 files/usr/sbin/mx4dbg-snapshot
 fi
+if [[ -f files/etc/init.d/mx4dbg ]]; then
+	chmod 0755 files/etc/init.d/mx4dbg
+fi
+mkdir -p files/etc/rc.d
+ln -sfn ../init.d/mx4dbg files/etc/rc.d/S97mx4dbg
 echo "prepare OK: pinned feeds, verified config, overlay copied to files/"

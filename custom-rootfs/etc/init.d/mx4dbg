@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# MX4DBG debug-only boot snapshot launcher.
+# S97mx4dbg runs after S95done/rc.local; not in sysupgrade keep lists, so a
+# restored stock/custom /etc/rc.local cannot disable it. Never edits rc.local.
+
+START=97
+
+start() {
+	local snap="${MX4DBG_SNAPSHOT:-/usr/sbin/mx4dbg-snapshot}"
+	[ -x "$snap" ] || return 0
+	"$snap" boot </dev/null >/dev/null 2>&1 &
+	return 0
+}
+
+boot() {
+	start "$@"
+}

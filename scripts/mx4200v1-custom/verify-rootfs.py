@@ -367,6 +367,9 @@ def main():
                    f"mx4dbg-snapshot missing event {ev}")
         expect("MX4DBG_SLEEP1" in stext and "MX4DBG_SLEEP3" in stext and
                "phase post180" in stext, "mx4dbg-snapshot finite schedule missing")
+        expect('( set -C; : > "$DONE" )' in stext and
+               'run_boot_snapshot </dev/null >/dev/null 2>&1 &' in stext,
+               "mx4dbg-snapshot async boot/atomic guard missing")
         expect(stext.count("log_ssh_hostkey") >= 3,
                "mx4dbg-snapshot must call log_ssh_hostkey at boot and post-boot snapshots")
         expect('MX4DBG_SSH_KEYGEN:-/usr/bin/ssh-keygen' in stext and
@@ -418,8 +421,18 @@ def main():
     rc_local = require_file("etc/rc.local")
     if rc_local:
         rtext = open(rc_local, encoding="utf-8").read()
-        expect("mx4dbg-snapshot boot" in rtext,
-               "debug rc.local hook missing")
+        expect("mx4dbg" not in rtext.lower() and "MX4DBG" not in rtext,
+               "debug hook must not be installed in /etc/rc.local")
+    init_service = require_file("etc/init.d/mx4dbg", executable=True)
+    if init_service:
+        itext = open(init_service, encoding="utf-8").read()
+        expect("START=97" in itext and
+               'snap="${MX4DBG_SNAPSHOT:-/usr/sbin/mx4dbg-snapshot}"' in itext and
+               '"$snap" boot </dev/null >/dev/null 2>&1 &' in itext and
+               "start() {" in itext and "boot() {" in itext and
+               "return 0" in itext,
+               "mx4dbg init service async launcher missing")
+    require_symlink("etc/rc.d/S97mx4dbg", "etc/init.d/mx4dbg", executable=True)
 
     if errors:
         print("rootfs verification FAILED:", file=sys.stderr)

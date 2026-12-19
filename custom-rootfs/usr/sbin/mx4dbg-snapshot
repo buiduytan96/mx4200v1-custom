@@ -190,12 +190,7 @@ log_res() {
 	mx4dbg RES "phase=$phase mem_total_kb=$mt mem_avail_kb=$ma swap_total_kb=$st swap_free_kb=$sf load1=${l1:-?} load5=${l5:-?} load15=${l15:-?} cpu_busy_pct=$cpu zram_bytes=${zram:-unknown}" || true
 }
 
-case "${1:-}" in
-boot)
-	if [ -e "$DONE" ]; then
-		exit 0
-	fi
-	: > "$DONE" 2>/dev/null || true
+run_boot_snapshot() {
 	mx4dbg BOOT "phase=init" || true
 	log_identity
 	log_ssh_hostkey
@@ -207,14 +202,26 @@ boot)
 	log_wan_svc
 	log_drivers
 	if [ "${MX4DBG_NO_SPAWN:-0}" != 1 ]; then
-		(
-			sleep "${MX4DBG_SLEEP1:-15}"
-			"$0" phase post15
-			sleep "${MX4DBG_SLEEP2:-45}"
-			"$0" phase post60
-			sleep "${MX4DBG_SLEEP3:-120}"
-			"$0" phase post180
-		) >/dev/null 2>&1 &
+		sleep "${MX4DBG_SLEEP1:-15}"
+		"$0" phase post15
+		sleep "${MX4DBG_SLEEP2:-45}"
+		"$0" phase post60
+		sleep "${MX4DBG_SLEEP3:-120}"
+		"$0" phase post180
+	fi
+}
+
+case "${1:-}" in
+boot)
+	if [ -e "$DONE" ]; then
+		exit 0
+	fi
+	# Atomic one-shot claim: concurrent legacy rc.local hook + init service cannot double-run.
+	( set -C; : > "$DONE" ) 2>/dev/null || exit 0
+	if [ "${MX4DBG_NO_SPAWN:-0}" = 1 ]; then
+		run_boot_snapshot
+	else
+		run_boot_snapshot </dev/null >/dev/null 2>&1 &
 	fi
 	;;
 phase)
