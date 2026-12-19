@@ -18,13 +18,26 @@ export WGET_OPTIONS="${WGET_OPTIONS:---timeout=30 --tries=2 --read-timeout=30}"
 
 # WSL: the Windows host IPv6 route reaches mirrors far faster than WSL IPv4.
 # Use it only when present; hashes are still checked by scripts/download.pl.
+CURL_TOOLS=""
 if [[ -x /mnt/c/Windows/System32/curl.exe ]]; then
 	CURL_TOOLS="$ROOT/tmp/mx4200v1-curl"
 	mkdir -p "$CURL_TOOLS"
 	cp scripts/mx4200v1-custom/curl-wsl.sh "$CURL_TOOLS/curl"
 	chmod 0755 "$CURL_TOOLS/curl"
-	export PATH="$CURL_TOOLS:$PATH"
 fi
+
+# OpenWrt rules.mk splits PATH on whitespace, so drop relative or spaced WSL
+# Windows PATH entries (for example "/mnt/c/Program Files/...") before make.
+SAFE_PATH=""
+while IFS= read -r entry; do
+	case "$entry" in
+	/*) case "$entry" in
+		*" "*) ;;
+		*) SAFE_PATH="${SAFE_PATH:+$SAFE_PATH:}$entry" ;;
+		esac ;;
+	esac
+done < <(printf '%s\n' "$PATH" | tr ':' '\n')
+export PATH="${CURL_TOOLS:+$CURL_TOOLS:}${SAFE_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 
 LOG="$ROOT/build.log"
 : > "$LOG"
