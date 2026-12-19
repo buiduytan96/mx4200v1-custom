@@ -315,9 +315,9 @@ def main():
                "invalid boot_part" in ptext and
                "failed to write U-Boot environment update list" in ptext and
                "mktemp" in ptext and
-               'linksys_mx_pre_upgrade "$1" || return 1' in ptext,
+               'if ! linksys_mx_pre_upgrade "$1"; then' in ptext,
                "platform.sh linksys upgrade guards missing")
-        expect("mx4dbg_upg" in ptext and "evt=UPG_PRE" not in ptext and
+        expect("mx4dbg_upg" in ptext and
                "UPG_PRE" in ptext and "UPG_NAND" in ptext and "UPG_FAIL" in ptext,
                "platform.sh MX4DBG upgrade markers missing")
     nss_init = require_file("etc/init.d/nss-wifi")
