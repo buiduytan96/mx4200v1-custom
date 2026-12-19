@@ -11,6 +11,20 @@ export LC_ALL=C
 export KBUILD_BUILD_USER=mx4200v1-custom
 export KBUILD_BUILD_HOST=custom-build
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797642806}"
+# Bound every mirror attempt so a slow source falls through to the next mirror.
+# OpenWrt still verifies each downloaded file against its Makefile hash.
+export CURL_OPTIONS="${CURL_OPTIONS:---silent --show-error --connect-timeout 10 --max-time 1200 --speed-limit 131072 --speed-time 15 --retry 1 --retry-delay 1}"
+export WGET_OPTIONS="${WGET_OPTIONS:---timeout=30 --tries=2 --read-timeout=30}"
+
+# WSL: the Windows host IPv6 route reaches mirrors far faster than WSL IPv4.
+# Use it only when present; hashes are still checked by scripts/download.pl.
+if [[ -x /mnt/c/Windows/System32/curl.exe ]]; then
+	CURL_TOOLS="$ROOT/tmp/mx4200v1-curl"
+	mkdir -p "$CURL_TOOLS"
+	cp scripts/mx4200v1-custom/curl-wsl.sh "$CURL_TOOLS/curl"
+	chmod 0755 "$CURL_TOOLS/curl"
+	export PATH="$CURL_TOOLS:$PATH"
+fi
 
 LOG="$ROOT/build.log"
 : > "$LOG"

@@ -26,6 +26,8 @@
                 "https://raw.githubusercontent.com"
         ],
 	"@GNU": [
+		"https://ftp.fau.de/gnu",
+		"https://ftp.gnu.org/gnu",
 		"https://ftpmirror.gnu.org",
 		"https://mirror.csclub.uwaterloo.ca/gnu",
 		"https://mirror.netcologne.de/gnu",

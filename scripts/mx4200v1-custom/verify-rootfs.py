@@ -4,11 +4,7 @@ import os
 import re
 import sys
 
-root = sys.argv[1] if len(sys.argv) > 1 else ""
-if not root or not os.path.isdir(root):
-    print("rootfs directory missing", file=sys.stderr)
-    raise SystemExit(1)
-
+root = ""
 errors = []
 
 
@@ -23,7 +19,7 @@ def require_file(rel, executable=False):
 
 
 def parse_uci(rel):
-    """Parse the simple UCI subset used by package config files."""
+    """Parse the UCI subset used by package config files (comments ignored)."""
     path = require_file(rel)
     sections = []
     if not path:
@@ -36,7 +32,7 @@ def parse_uci(rel):
                 continue
             m = re.match(r"^config\s+(\S+)(?:\s+['\"]?([^'\"\s]+)['\"]?)?", line)
             if m:
-                cur = {"type": m.group(1), "name": m.group(2), "options": {}}
+                cur = {"type": m.group(1), "name": m.group(2), "options": {}, "lists": {}}
                 sections.append(cur)
                 continue
             m = re.match(r"^option\s+(\S+)\s+(.*)$", line)
@@ -45,6 +41,13 @@ def parse_uci(rel):
                 if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
                     val = val[1:-1]
                 cur["options"][m.group(1)] = val
+                continue
+            m = re.match(r"^list\s+(\S+)\s+(.*)$", line)
+            if m and cur is not None:
+                val = m.group(2).strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                    val = val[1:-1]
+                cur["lists"].setdefault(m.group(1), []).append(val)
     return sections
 
 
@@ -60,123 +63,236 @@ def expect(cond, msg):
         errors.append(msg)
 
 
-# Required services and binaries.
-for rel, exe in [
-    ("etc/init.d/zram", True),
-    ("etc/init.d/sqm", True),
-    ("etc/init.d/pbr", True),
-    ("etc/init.d/adblock-fast", True),
-    ("etc/init.d/qca-ppe-qos", True),
-    ("etc/init.d/nss-wifi", True),
-    ("etc/uci-defaults/99-flow-offload", True),
-    ("etc/uci-defaults/99-mx4200v1-custom", True),
-    ("etc/config/nss-wifi", False),
-    ("etc/config/qca-ppe-qos", False),
-    ("etc/config/sqm", False),
-    ("etc/config/pbr", False),
-    ("etc/config/adblock-fast", False),
-    ("etc/config/uhttpd", False),
-    ("lib/firmware/qca-nss0-retail-12.5.bin", False),
-    ("lib/firmware/qca-nss0-retail-11.4.bin", False),
-    ("lib/firmware/qca-nss0-retail.bin", False),
-    ("usr/share/luci/menu.d/luci-app-qca-ppe-qos.json", False),
-    ("usr/share/luci/menu.d/luci-app-sqm.json", False),
-    ("usr/share/luci/menu.d/luci-app-pbr.json", False),
-    ("usr/share/luci/menu.d/luci-app-adblock-fast.json", False),
-    ("www/luci-static/resources/view/network/qca-ppe-qos.js", False),
-]:
-    require_file(rel, exe)
+def parse_release(rel):
+    path = require_file(rel)
+    values = {}
+    if not path:
+        return values
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            m = re.match(r"^([A-Z_]+)=(.*)$", raw.strip())
+            if not m:
+                continue
+            val = m.group(2).strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                val = val[1:-1]
+            values[m.group(1)] = val
+    return values
 
-# NSS Wi-Fi: original Julius stack, enabled with firmware 12.5.
-nss = parse_uci("etc/config/nss-wifi")
-sec = find_section(nss, "general")
-expect(sec is not None and sec["options"].get("offload") == "1",
-       "nss-wifi.general.offload must be 1")
-expect(sec is not None and sec["options"].get("firmware") == "12.5",
-       "nss-wifi.general.firmware must be 12.5")
 
-# PPE hardware QoS: shipped enabled, DNS rule active, other examples off.
-qos = parse_uci("etc/config/qca-ppe-qos")
-sec = find_section(qos, "global")
-expect(sec is not None and sec["options"].get("enabled") == "1",
-       "qca-ppe-qos.global.enabled must be 1")
-for rule in [s for s in qos if s["type"] == "rule"]:
-    enabled = rule["options"].get("enabled", "0")
-    name = rule["options"].get("name", "?")
-    if name == "DNS":
-        expect(enabled == "1", "qca-ppe-qos DNS rule must be enabled")
-    else:
-        expect(enabled == "0", f"qca-ppe-qos example rule {name!r} must stay disabled")
+def active_sshd_options(root_dir):
+    """Return active sshd_config directives from the main file and drop-ins."""
+    opts = {}
+    paths = ["etc/ssh/sshd_config"]
+    dropin_dir = os.path.join(root_dir, "etc/ssh/sshd_config.d")
+    if os.path.isdir(dropin_dir):
+        for name in sorted(os.listdir(dropin_dir)):
+            if name.endswith(".conf"):
+                paths.append(f"etc/ssh/sshd_config.d/{name}")
+    for rel in paths:
+        path = os.path.join(root_dir, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(None, 1)
+                key = parts[0].lower()
+                val = parts[1].strip() if len(parts) > 1 else ""
+                opts.setdefault(key, val)
+    return opts
 
-# SQM: stock queue is CAKE, disabled, and points at piece_of_cake until first boot.
-sqm = parse_uci("etc/config/sqm")
-sec = find_section(sqm, "queue", "eth1") or next((s for s in sqm if s["type"] == "queue"), None)
-expect(sec is not None, "missing stock sqm queue")
-if sec is not None:
-    expect(sec["options"].get("enabled") == "0", "sqm queue must ship disabled")
-    expect(sec["options"].get("qdisc") == "cake", "sqm qdisc must be cake")
-    expect(sec["options"].get("script") == "piece_of_cake.qos",
-           "stock sqm script must be piece_of_cake.qos before first-boot overlay")
 
-overlay = require_file("etc/uci-defaults/99-mx4200v1-custom")
-if overlay:
-    text = open(overlay, encoding="utf-8").read()
-    expect("ppe_cake.qos" in text, "first-boot overlay must select ppe_cake.qos")
-    expect("redirect_https" in text, "first-boot overlay must enable uhttpd HTTPS redirect")
+def main():
+    global root, errors
+    root = sys.argv[1] if len(sys.argv) > 1 else ""
+    expected_revision = sys.argv[2] if len(sys.argv) > 2 else ""
+    errors = []
+    if not root or not os.path.isdir(root):
+        print("rootfs directory missing", file=sys.stderr)
+        raise SystemExit(1)
 
-# Optional services: every shipped switch/rule/list must default to disabled.
-ab = parse_uci("etc/config/adblock-fast")
-sec = find_section(ab, "adblock-fast", "config")
-expect(sec is not None and sec["options"].get("enabled") == "0",
-       "adblock-fast.config.enabled must be 0")
-for item in [s for s in ab if s["type"] == "file_url"]:
-    expect(item["options"].get("enabled", "0") == "0",
-           f"adblock-fast list {item['options'].get('name', '?')!r} must be disabled")
+    # Required services and binaries.
+    for rel, exe in [
+        ("etc/init.d/zram", True),
+        ("etc/init.d/sqm", True),
+        ("etc/init.d/pbr", True),
+        ("etc/init.d/adblock-fast", True),
+        ("etc/init.d/qca-ppe-qos", True),
+        ("etc/init.d/nss-wifi", True),
+        ("etc/init.d/sshd", True),
+        ("etc/uci-defaults/99-flow-offload", True),
+        ("etc/uci-defaults/99-mx4200v1-custom", True),
+        ("etc/config/nss-wifi", False),
+        ("etc/config/qca-ppe-qos", False),
+        ("etc/config/sqm", False),
+        ("etc/config/pbr", False),
+        ("etc/config/adblock-fast", False),
+        ("etc/config/uhttpd", False),
+        ("etc/config/rpcd", False),
+        ("etc/ssh/sshd_config", False),
+        ("usr/sbin/sshd", True),
+        ("usr/bin/openssl", True),
+        ("lib/libustream-ssl.so", False),
+        ("lib/upgrade/keep-apk-conffiles.sh", False),
+        ("sbin/sysupgrade", False),
+        ("lib/firmware/qca-nss0-retail-12.5.bin", False),
+        ("lib/firmware/qca-nss0-retail-11.4.bin", False),
+        ("lib/firmware/qca-nss0-retail.bin", False),
+        ("usr/share/luci/menu.d/luci-app-qca-ppe-qos.json", False),
+        ("usr/share/luci/menu.d/luci-app-sqm.json", False),
+        ("usr/share/luci/menu.d/luci-app-pbr.json", False),
+        ("usr/share/luci/menu.d/luci-app-adblock-fast.json", False),
+        ("www/luci-static/resources/view/network/qca-ppe-qos.js", False),
+    ]:
+        require_file(rel, exe)
 
-pbr = parse_uci("etc/config/pbr")
-sec = find_section(pbr, "pbr", "config")
-expect(sec is not None and sec["options"].get("enabled") == "0",
-       "pbr.config.enabled must be 0")
-for item in [s for s in pbr if s["type"] in ("include", "dns_policy", "policy")]:
-    expect(item["options"].get("enabled", "0") == "0",
-           f"pbr {item['type']} {item['options'].get('name', '?')!r} must be disabled")
+    # NSS Wi-Fi: original Julius stack, enabled with firmware 12.5.
+    nss = parse_uci("etc/config/nss-wifi")
+    sec = find_section(nss, "general")
+    expect(sec is not None and sec["options"].get("offload") == "1",
+           "nss-wifi.general.offload must be 1")
+    expect(sec is not None and sec["options"].get("firmware") == "12.5",
+           "nss-wifi.general.firmware must be 12.5")
 
-uhttpd = parse_uci("etc/config/uhttpd")
-main = find_section(uhttpd, "uhttpd", "main")
-expect(main is not None and "listen_https" in " ".join(
-    open(os.path.join(root, "etc/config/uhttpd"), encoding="utf-8").read().splitlines()),
-    "uhttpd HTTPS listener missing")
-expect(main is not None and main["options"].get("redirect_https") == "0",
-       "stock uhttpd.redirect_https must be 0 before first-boot overlay")
+    # PPE hardware QoS: shipped enabled, DNS rule active, other examples off.
+    qos = parse_uci("etc/config/qca-ppe-qos")
+    sec = find_section(qos, "global")
+    expect(sec is not None and sec["options"].get("enabled") == "1",
+           "qca-ppe-qos.global.enabled must be 1")
+    for rule in [s for s in qos if s["type"] == "rule"]:
+        enabled = rule["options"].get("enabled", "0")
+        name = rule["options"].get("name", "?")
+        if name == "DNS":
+            expect(enabled == "1", "qca-ppe-qos DNS rule must be enabled")
+        else:
+            expect(enabled == "0", f"qca-ppe-qos example rule {name!r} must stay disabled")
 
-# Build label inside the image.
-rel = require_file("etc/openwrt_release")
-if rel:
-    text = open(rel, encoding="utf-8").read()
-    expect("DISTRIB_ID='OpenWrt-MX4200v1-Custom'" in text, "wrong DISTRIB_ID")
-    expect("DISTRIB_RELEASE='custom-1.0'" in text, "wrong DISTRIB_RELEASE")
-    expect("DISTRIB_TARGET='qualcommax/ipq807x'" in text, "wrong DISTRIB_TARGET")
-ver = require_file("etc/openwrt_version")
-if ver:
-    expect(open(ver, encoding="utf-8").read().strip() == "custom-1.0",
-           "wrong /etc/openwrt_version")
+    # SQM: the feed ships one stock queue named 'eth1'. It must be CAKE and
+    # disabled, pointing at piece_of_cake.qos until the first-boot overlay.
+    sqm = parse_uci("etc/config/sqm")
+    sec = find_section(sqm, "queue", "eth1")
+    expect(sec is not None, "missing stock sqm queue named 'eth1'")
+    if sec is not None:
+        expect(sec["options"].get("enabled") == "0",
+               "sqm.eth1 must ship disabled")
+        expect(sec["options"].get("qdisc") == "cake",
+               "sqm.eth1 qdisc must be cake")
+        expect(sec["options"].get("script") == "piece_of_cake.qos",
+               "stock sqm.eth1 script must be piece_of_cake.qos before first-boot overlay")
 
-# No default password: root hash must stay empty or locked as shipped.
-shadow = os.path.join(root, "etc/shadow")
-if os.path.isfile(shadow):
-    for line in open(shadow, encoding="utf-8", errors="replace"):
-        parts = line.rstrip("\n").split(":")
-        if parts and parts[0] == "root":
-            pw = parts[1] if len(parts) > 1 else ""
-            expect(pw == "" or pw.startswith("!") or pw.startswith("*"),
-                   "root password field must not contain a baked-in password hash")
-            break
+    overlay = require_file("etc/uci-defaults/99-mx4200v1-custom")
+    if overlay:
+        text = open(overlay, encoding="utf-8").read()
+        expect("sqm.eth1.script" in text, "first-boot overlay must target sqm.eth1")
+        expect("ppe_cake.qos" in text, "first-boot overlay must select ppe_cake.qos")
+        expect("redirect_https" in text, "first-boot overlay must enable uhttpd HTTPS redirect")
 
-if errors:
-    print("rootfs verification FAILED:", file=sys.stderr)
-    for err in errors:
-        print(f"  - {err}", file=sys.stderr)
-    raise SystemExit(1)
+    # Optional services: every shipped switch/rule/list must default to disabled.
+    ab = parse_uci("etc/config/adblock-fast")
+    sec = find_section(ab, "adblock-fast", "config")
+    expect(sec is not None and sec["options"].get("enabled") == "0",
+           "adblock-fast.config.enabled must be 0")
+    for item in [s for s in ab if s["type"] == "file_url"]:
+        expect(item["options"].get("enabled", "0") == "0",
+               f"adblock-fast list {item['options'].get('name', '?')!r} must be disabled")
 
-print("rootfs verification OK: NSS 12.5, PPE QoS, CAKE+SQM overlay, LuCI HTTPS overlay")
-print("rootfs optional services default off: adblock-fast=0, pbr=0; no baked-in root password")
+    pbr = parse_uci("etc/config/pbr")
+    sec = find_section(pbr, "pbr", "config")
+    expect(sec is not None and sec["options"].get("enabled") == "0",
+           "pbr.config.enabled must be 0")
+    for item in [s for s in pbr if s["type"] in ("include", "dns_policy", "policy")]:
+        expect(item["options"].get("enabled", "0") == "0",
+               f"pbr {item['type']} {item['options'].get('name', '?')!r} must be disabled")
+
+    # uhttpd: HTTPS listener must be a real parsed list/option, not a comment,
+    # and stock redirect_https must be 0 until the first-boot overlay.
+    uhttpd = parse_uci("etc/config/uhttpd")
+    main_sec = find_section(uhttpd, "uhttpd", "main")
+    expect(main_sec is not None, "missing uhttpd main section")
+    if main_sec is not None:
+        listeners = list(main_sec["lists"].get("listen_https", []))
+        if "listen_https" in main_sec["options"]:
+            listeners.append(main_sec["options"]["listen_https"])
+        listeners = [v.strip() for v in listeners if v.strip()]
+        expect(len(listeners) > 0 and any(":" in v for v in listeners),
+               "uhttpd main has no active listen_https listener")
+        expect(main_sec["options"].get("redirect_https") == "0",
+               "stock uhttpd.redirect_https must be 0 before first-boot overlay")
+        expect(main_sec["options"].get("cert") == "/etc/uhttpd.crt" and
+               main_sec["options"].get("key") == "/etc/uhttpd.key",
+               "uhttpd cert/key paths must match first-boot generation paths")
+
+    # OpenSSH defaults: no root password login or empty-password login.
+    sshd_opts = active_sshd_options(root)
+    permit_root = sshd_opts.get("permitrootlogin", "prohibit-password").lower()
+    expect(permit_root in ("prohibit-password", "no", "forced-commands-only"),
+           f"sshd PermitRootLogin must not allow passwords (got {permit_root!r})")
+    permit_empty = sshd_opts.get("permitemptypasswords", "no").lower()
+    expect(permit_empty == "no",
+           f"sshd PermitEmptyPasswords must be no (got {permit_empty!r})")
+
+    rpcd = parse_uci("etc/config/rpcd")
+    login = next((s for s in rpcd if s["type"] == "login" and
+                  s["options"].get("username") == "root"), None)
+    expect(login is not None and login["options"].get("password") == "$p$root",
+           "rpcd root login must reference system shadow (password '$p$root')")
+
+    # Build label and revision inside the image. /etc/openwrt_version is
+    # VERSION_CODE (falling back to REVISION), not VERSION_NUMBER.
+    relmap = parse_release("etc/openwrt_release")
+    expect(relmap.get("DISTRIB_ID") == "OpenWrt-MX4200v1-Custom", "wrong DISTRIB_ID")
+    expect(relmap.get("DISTRIB_RELEASE") == "custom-1.0", "wrong DISTRIB_RELEASE")
+    expect(relmap.get("DISTRIB_TARGET") == "qualcommax/ipq807x", "wrong DISTRIB_TARGET")
+    revision = relmap.get("DISTRIB_REVISION", "")
+    expect(bool(revision), "DISTRIB_REVISION is empty")
+    ver = require_file("etc/openwrt_version")
+    if ver:
+        embedded_rev = open(ver, encoding="utf-8").read().strip()
+        expect(bool(embedded_rev), "/etc/openwrt_version is empty")
+        expect(embedded_rev == revision,
+               f"/etc/openwrt_version {embedded_rev!r} != DISTRIB_REVISION {revision!r}")
+        if expected_revision:
+            expect(embedded_rev == expected_revision,
+                   f"/etc/openwrt_version {embedded_rev!r} != metadata revision {expected_revision!r}")
+
+    # Stock OpenWrt root shadow field stays empty (no baked password); thereby
+    # LuCI/rpcd can initialize the admin account over LAN on first boot.
+    shadow = require_file("etc/shadow")
+    root_line = None
+    if shadow:
+        for line in open(shadow, encoding="utf-8", errors="replace"):
+            parts = line.rstrip("\n").split(":")
+            if parts and parts[0] == "root":
+                root_line = parts
+                break
+        expect(root_line is not None, "root entry missing from /etc/shadow")
+        if root_line is not None:
+            pw = root_line[1] if len(root_line) > 1 else ""
+            expect(pw == "",
+                   "root password field must stay stock-empty (no baked hash)")
+
+    # keep-apk-conffiles.sh hook must be installed and register its function.
+    hook = require_file("lib/upgrade/keep-apk-conffiles.sh")
+    if hook:
+        htext = open(hook, encoding="utf-8").read()
+        expect("keep_apk_conffiles()" in htext and
+               "append sysupgrade_init_conffiles keep_apk_conffiles" in htext,
+               "keep-apk-conffiles.sh hook is incomplete")
+
+    if errors:
+        print("rootfs verification FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        raise SystemExit(1)
+
+    print("rootfs verification OK: NSS 12.5, PPE QoS, CAKE+SQM overlay, LuCI HTTPS overlay")
+    print("rootfs auth defaults OK: stock empty root shadow (LAN LuCI first-boot setup), "
+          "OpenSSH root password/empty-password login disabled")
+    print("rootfs optional services default off: adblock-fast=0, pbr=0, sqm=0")
+
+
+if __name__ == "__main__":
+    main()

@@ -5,22 +5,26 @@
 
 # LuCI over HTTPS: redirect plain HTTP to HTTPS. uhttpd generates its
 # self-signed certificate on first start.
-uci -q set uhttpd.main.redirect_https='1'
-uci -q commit uhttpd
+uci -q set uhttpd.main.redirect_https='1' || exit 1
+uci -q commit uhttpd || exit 1
 
-# SQM stays disabled. Point the untouched stock queue at ppe_cake.qos so that
-# enabling it later runs CAKE on PPE-offloaded flows too. A queue the user
-# already changed is left alone.
+# SQM stays disabled. Point the untouched stock queue (named eth1 by the
+# sqm-scripts feed) at ppe_cake.qos so that enabling it later runs CAKE on
+# PPE-offloaded flows too. A queue the user already changed is left alone.
 if [ "$(uci -q get sqm.eth1.script)" = piece_of_cake.qos ] &&
    [ "$(uci -q get sqm.eth1.enabled)" = 0 ]; then
-    uci -q set sqm.eth1.script='ppe_cake.qos'
-    uci -q set sqm.eth1.qdisc='cake'
-    uci -q set sqm.eth1.enabled='0'
-    wan_dev=$(uci -q get network.wan.device)
-    [ -n "$wan_dev" ] && uci -q set sqm.eth1.interface="${wan_dev%%.*}"
-    uci -q commit sqm
+	uci -q set sqm.eth1.script='ppe_cake.qos' || exit 1
+	uci -q set sqm.eth1.qdisc='cake' || exit 1
+	uci -q set sqm.eth1.enabled='0' || exit 1
+	wan_dev=$(uci -q get network.wan.device)
+	if [ -n "$wan_dev" ]; then
+		uci -q set sqm.eth1.interface="${wan_dev%%.*}" || exit 1
+	fi
+	uci -q commit sqm || exit 1
 fi
 
-uci -q set system.@system[0].mx4200v1_custom_defaults='1'
-uci -q commit system
+# Only mark success after every required commit succeeded; otherwise a later
+# boot retries this script.
+uci -q set system.@system[0].mx4200v1_custom_defaults='1' || exit 1
+uci -q commit system || exit 1
 exit 0

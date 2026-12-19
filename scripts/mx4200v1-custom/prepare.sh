@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepare a clean OpenWrt tree for the MX4200v1 custom image:
+# Prepare an OpenWrt build tree for the MX4200v1 custom image:
 # pinned feeds, seed config + defconfig + symbol verification, rootfs overlay.
 # No root, no host package installs, no secrets.
 set -euo pipefail
@@ -43,7 +43,7 @@ cp "$SEED" .config
 make defconfig
 bash "$VERIFY" "$SEED" .config
 
-rm -rf files
+# Copy only the overlay files; keep anything else already present in files/.
 mkdir -p files
 cp -a "$OVERLAY/." files/
 chmod 0755 files/etc/uci-defaults/99-mx4200v1-custom
