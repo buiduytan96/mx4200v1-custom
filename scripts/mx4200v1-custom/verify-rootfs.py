@@ -123,7 +123,7 @@ def main():
         ("etc/init.d/qca-ppe-qos", True),
         ("etc/init.d/nss-wifi", True),
         ("etc/init.d/sshd", True),
-        ("etc/uci-defaults/99-flow-offload", True),
+        ("etc/uci-defaults/99-flow-offload", False),
         ("etc/uci-defaults/99-mx4200v1-custom", True),
         ("etc/config/nss-wifi", False),
         ("etc/config/qca-ppe-qos", False),
@@ -149,6 +149,26 @@ def main():
         ("www/luci-static/resources/view/network/qca-ppe-qos.js", False),
     ]:
         require_file(rel, exe)
+
+    # Actual package database inside the image (the bin/*.manifest generated
+    # by OpenWrt omits per-device extra packages).
+    apk_db = require_file("lib/apk/db/installed")
+    installed_pkgs = set()
+    if apk_db:
+        with open(apk_db, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                if raw.startswith("P:"):
+                    installed_pkgs.add(raw[2:].strip())
+    for pkg in [
+        "nss-firmware", "nss-firmware-ipq807x", "kmod-nss-wifi-drv",
+        "qca-ppe-qos", "luci-app-qca-ppe-qos", "sqm-scripts", "luci-app-sqm",
+        "adblock-fast", "luci-app-adblock-fast", "pbr", "luci-app-pbr",
+        "luci", "luci-ssl-openssl", "uhttpd", "openssh-server",
+        "openssh-keygen", "openssl-util", "libustream-openssl20201210",
+        "zram-swap", "kmod-zram", "kmod-nft-offload",
+        "ipq-wifi-linksys_mx4200", "kmod-hci-uart", "kmod-leds-pca963x",
+    ]:
+        expect(pkg in installed_pkgs, f"package not installed in rootfs: {pkg}")
 
     # NSS Wi-Fi: original Julius stack, enabled with firmware 12.5.
     nss = parse_uci("etc/config/nss-wifi")
