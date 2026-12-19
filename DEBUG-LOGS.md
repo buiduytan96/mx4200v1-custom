@@ -191,4 +191,42 @@ dd if=/dev/sdX of=/dev/null bs=1M count=1024 iflag=direct status=progress
 
 ## 9. Bằng chứng build/debug và kiểm chứng
 
-**DEBUG_BUILD_EVIDENCE_PLACEHOLDER**
+### 9.1 Bản build DEBUG đã kiểm chứng
+
+- **Nhánh/commit code**: `mx4200v1-custom-debug`, commit code `6197974752` (trên nền `e030101f21`/code thường `69df23a30b`); commit tài liệu sau đó chỉ sửa `DEBUG-LOGS.md`. Revision trong ảnh/metadata: `r0+39718-6197974752`.
+- **Build**: WSL Debian 13 (trixie), user `taan`, incremental thật trong cây đã có cache (không `make clean`/không build lại từ đầu, không chạy trùng); `SOURCE_DATE_EPOCH=1797642806`. Kernel được prepare lại do tăng patch hash, áp `0990`/`0991`; mac80211 patch `999` áp vào backports; NSS/EDMA/PPE source trong fork được biên dịch lại; kết quả `exit=0`, `VERIFY OK`.
+- **Ảnh debug xuất riêng Windows** (không ghi đè ảnh cũ):
+  - `E:\wifi-free-blan\firmware\candidates\mx4200v1-custom-debug-6197974752\openwrt-mx4200v1-debug-qualcommax-ipq807x-linksys_mx4200v1-squashfs-sysupgrade.bin`
+  - size: `22446373` byte; SHA-256: `39976e90dc25670615c50615ead041d5786864ad060e3d2fe9b0567f1149df73`.
+  - `SHA256SUMS`: `config.buildinfo` `eecc1559222de949b5dc5fed485e44d7056012e562505a2ecc3f5bd5e88d7671`; `sysupgrade-metadata.json` `2479f021132cde1f39ac4ccfc5a2786b9ca9618b73aa6089276cc4f79e25db96`; `sha256sum -c SHA256SUMS` OK.
+- **Nhãn/metadata**: `DISTRIB_ID='OpenWrt-MX4200v1-Debug'`, `DISTRIB_RELEASE='debug-1.0'`; metadata `metadata_version 1.1`, `compat_version 1.0`, `supported_devices ["linksys,mx4200v1"]`, `dist OpenWrt-MX4200v1-Debug`, `version debug-1.0`, `target qualcommax/ipq807x`, `board linksys_mx4200v1`, `revision r0+39718-6197974752`.
+- **FIT kernel**: `5959436` byte ≤ `6291456`, headroom `332020`, magic `d00dfeed`, delta so mốc tham chiếu `-189572`; `fit_limit` và `fit_structure`/`fit_hash` đều PASS bởi cross-check.
+- **Marker thật trong kernel/module đã biên dịch** (`verify-artifacts.sh` báo):
+  - Compiled marker OK: `MX4DBG evt=EDMA_`, `PPE_`, `NAND_`, `WCSS_`, `CPUFREQ_`, `CPR4_`, `WDT_`, `TSENS_`, `ZRAM_`, `I2C_QUP_`, `LED_PCA963X_`, `USB_`, `NSS_`, `ATH11K_` trong `vmlinux` + module rootfs; `EDMA_`, `PPE_`, `NAND_`, `WCSS_` xác nhận trong `vmlinux` (built-in).
+  - Module marker OK: `nss-wifi-drv.ko` (`NSS_`), `ath11k.ko` (`ATH11K_`), `dwc3.ko`/`xhci-hcd.ko`/`usb-storage.ko`/`uas.ko` (`USB_`).
+  - `cmp` xác nhận `/etc/init.d/nss-wifi` và `/lib/upgrade/platform.sh` trong rootfs trùng byte nguồn fork; rootfs có `/lib/mx4dbg.sh`, `/usr/sbin/mx4dbg-snapshot` executable, `/etc/rc.local` hook.
+- **Offline mock (trước/sau, success/fail/mất logger, giới hạn log, mồi rò dữ liệu)**:
+  - `UPGRADE MOCK OK: slots, preserve-slot, invalid/read/write/mktemp errors, stale file, caller stop, debug logger fallback` — test thêm `UPG_PRE/UPG_ENV/UPG_NAND/UPG_FAIL`, logger fail/mất logger vẫn đúng exit, fallback kmsg/console, không rò `MOCK_UBOOT_SECRET/MOCK_SECRET_ENV`.
+  - `NSS-WIFI MOCK OK: timeout keeps marker and skips core boot; ready boots after marker; marker failure/logger loss stays safe` — test `WIFI_MARKER/MOD/TIMEOUT/READY/CORE/FALLBACK`, logger fail/mất logger không đổi exit/không boot sai.
+  - `MX4DBG MOCK OK` — helper cắt dòng ≤480 ký tự (dòng log thực tế len 490 kèm tag logger), logger fail/mất socket fallback kmsg, snapshot đủ `BOOT/IDENT/BOOTPART/UBI_OVERLAY/PSTORE/WIFI/USB/EDMA_PPE/WAN/SVC/DRV/RES`, đúng 3 mốc 15/45/120 s, one-shot boot, không rò `MOCK_SECRET_*`/MAC/IP mồi.
+  - `OFFLINE DEFAULTS OK: eth1 overlay, failed commit handling, user queue preserved, HTTPS comment ignored`.
+- **Cross-check độc lập** bằng `recovery/mx4200v1-check/check-sysupgrade.ts` với SHA-256 bản debug:
+  ```
+  bun recovery/mx4200v1-check/check-sysupgrade.ts <debug-sysupgrade.bin> --sha256 39976e90dc25670615c50615ead041d5786864ad060e3d2fe9b0567f1149df73
+  MX4200v1 offline sysupgrade precheck (read-only): PASS
+  OK [sha256] match 39976e90...
+  OK [fwtool] magic FWx0, version 1, metadata size 293, JAMCRC 0xdbcbacf7 verified
+  OK [metadata] metadata 1.1, compat 1.0, board linksys_mx4200v1, target qualcommax/ipq807x, supported_devices [linksys,mx4200v1]
+  OK [tar_layout] ustar entries ok ... zero padding before metadata
+  OK [tar_control] CONTROL = "BOARD=linksys_mx4200v1\n"
+  OK [fit_limit] FIT kernel 5959436 bytes <= 6291456 (headroom 332020)
+  OK [fit_structure] FDT totalsize 5959436, structure/strings/rsvmap valid, 2 image node(s)
+  OK [fit_hash] 4 FIT image hash(es) verified (crc32, sha1)
+  OK [squashfs_root] squashfs 4.0, xz, block_size 262144, bytes_used 16473946, padding zero
+  FLASH_ELIGIBLE: NO — Offline precheck only
+  ```
+- **Giữ ảnh custom 69df23a30b + bằng chứng cũ**: `E:\wifi-free-blan\firmware\candidates\mx4200v1-custom-69df23a30b\...squashfs-sysupgrade.bin` vẫn hash `b8628aab594c53e2d6ae1753cf717b2a770cece76fede908b5be64a6cc1afecd`; `dist/` Linux cũ vẫn hash trên; ảnh gốc official trong `firmware/` không bị ghi đè; ảnh thường trong `bin/targets/.../old-normal-69df23a30b/` chỉ được dời sang thư mục con để target output incremental chỉ còn đúng một ảnh debug, không xóa.
+- **Kiểm tra gỡ sạch**: archive sạch của nhánh thường `mx4200v1-custom` (HEAD `e030101f21`) không có `custom-rootfs/lib/mx4dbg.sh`, `usr/sbin/mx4dbg-snapshot`, patch `0990/0991/999`; `grep -RInE 'MX4DBG|mx4dbg|WIFI_TIMEOUT|WIFI_CORE|UPG_PRE|UPG_NAND' custom-rootfs package target/linux/qualcommax scripts/mx4200v1-custom --exclude=DEBUG-LOGS.md` không có kết quả. Nhánh production/ảnh cũ giữ nguyên mặc định.
+- **Dòng tham chiếu driver** (tại commit `6197974752`): `nss_core.c:448,451,534,749,856,861,882,926,933,944,947,984,999,1004,1009,1019,1029,1053,1084,1462,1601`; `nss_meminfo.c:365,367`; `nss_ring.c:619,634,946,950`; `nss_wifili.c:245,361,409,1173,2561,2712,2744,2749,2767,2806,2845`; `qca_edma.c:376,2669,2847,4428,4433,4459,4506,4535,5051,5066`; `qca_ppe_main.c:1081,1785,1860,3113,3122,3142,3177,3463,3474`; `qca_ppe_flow_offload.c:2307`. Kernel driver patch thêm: `0990-mx4dbg-usb-core-xhci-dwc3-storage-phy.patch` (dwc3-qcom/core/host, xhci-plat/hub, core/hub, uas/usb-storage, phy qmp/qusb2), `0991-mx4dbg-soc-mtd-wcss-clocks-thermal-storage.patch` (qcom_nandc, qcom_q6v5_wcss_sec, qcom-cpufreq-nvmem, cpr4, qcom-wdt, tsens, zram, i2c-qup, leds-pca963x), `999-mx4dbg-ath11k-lifecycle.patch` (ath11k core/ahb/qmi).
+- **Giới hạn**: chưa flash/chạy trên phần cứng thật; mọi kiểm chứng là tĩnh/build/offline mock/cross-check. Không đo tốc độ USB thực hay NSS runtime trên router (theo yêu cầu không chạm router/không ghi USB); log USB chỉ cho biết link negotiated và driver storage/UAS, còn throughput phải đo đọc `dd if=/dev/sdX of=/dev/null iflag=direct` sau khi tự flash. Log `UPG_*` không thấy bước flash đầu từ firmware official. Log nằm RAM/kmsg, mất khi reboot; không dùng pstore để lưu log.
+
