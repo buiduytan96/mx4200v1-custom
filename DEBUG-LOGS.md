@@ -1,16 +1,16 @@
 # MX4200v1 DEBUG logs (nhánh `mx4200v1-custom-debug`)
 
-Tài liệu này chỉ áp dụng cho **bản DEBUG** dựng từ nhánh `mx4200v1-custom-debug` (tách từ HEAD `e030101f21`, trên nền code commit `69df23a30b` / ảnh thường đã lưu bảng riêng). Bản debug có nhãn/filename riêng `OpenWrt-MX4200v1-Debug` / `openwrt-mx4200v1-debug-...`; nhánh production `mx4200v1-custom` và ảnh custom `69df23a30b` + bằng chứng cũ không bị thay đổi. Không flash, không chạm router, không thay đổi mạng.
+Tài liệu này chỉ áp dụng cho **bản DEBUG** dựng từ nhánh `mx4200v1-custom-debug` (tách từ HEAD `e030101f21`, trên nền code commit `69df23a30b` / ảnh thường đã lưu bảng riêng). Bản debug có nhãn/filename riêng `OpenWrt-MX4200v1-Debug` / `openwrt-mx4200v1-debug-...`; nhánh production `mx4200v1-custom` và ảnh custom `69df23a30b` + bằng chứng cũ không bị thay đổi; ảnh debug trước `6197974752` cũng được giữ riêng, không ghi đè. Không flash, không chạm router, không thay đổi mạng.
 
 ## 1. Nguyên tắc chung
 
 - Prefix nhất quán **`MX4DBG`**. Log người dùng: `MX4DBG t=<uptime_seconds> evt=<CODE> key=value...`. Kernel driver dùng `pr_info`/`pr_info_ratelimited` với `MX4DBG evt=<CODE> ...`; timestamp uptime do printk/dmesg cung cấp `[  12.345]`.
 - Đích ghi:
-  - Người dùng: `mx4dbg` ghi vào syslog RAM qua `logger -t MX4DBG` khi `/dev/log` tồn tại; nếu chưa có/không ghi được thì ghi `/dev/kmsg` (early boot, xem bằng `dmesg`). Không ghi file log xuống flash; chỉ marker UCI/protection có sẵn của ảnh mới được ghi như hành vi thường.
+  - Người dùng: `mx4dbg` ghi vào syslog RAM qua `logger -t MX4DBG` khi `/dev/log` tồn tại; nếu chưa có/không ghi được thì ghi `/dev/kmsg` (early boot, xem bằng `dmesg`). Không ghi file log xuống flash; chỉ marker UCI/protection có sẵn của ảnh mới được ghi như hành vi thường. Riêng `SSH_HOSTKEY` chỉ đi syslog RAM (fallback kmsg khi logger lỗi) để đọc qua LuCI System Log; không ghi flash.
   - Upgrade trong ramfs: `mx4dbg_upg` ghi `logger` + `/dev/kmsg` + `/dev/console` (nếu ghi được) cho các mốc `UPG_*`; console ramfs thấy được trên serial/console.
 - Log syslog RAM bị giới hạn bởi ring buffer `logd` (RAM) và có thể mất khi reboot; kmsg bị giới hạn bởi kernel ring buffer. Mỗi dòng người dùng bị cắt còn tối đa **480 ký tự**; chỉ có số sự kiện hữu hạn, không polling vô hạn. Sau boot có đúng 3 ảnh chụp tại 15 s / 60 s / 180 s rồi tiến trình con kết thúc.
 - Mọi lỗi logger/helper đều bị nuốt (`|| true`, helper luôn `return 0`); không ảnh hưởng exit status, boot, upgrade/rollback. Không có dependency bắt buộc: thiếu `/lib/mx4dbg.sh` thì script no-op.
-- Không log mật khẩu/hash, khóa, cookie, token, SSID, IP, MAC, serial, VID/PID, tên thiết bị USB, full env/cmdline, cấu hình thô hay nội dung gói/URB. Không log per-packet/per-URB/per-IRQ; sự kiện lặp dùng `pr_info_ratelimited`. Không thêm timer tần số cao, không đọc/ghi thanh ghi ngoài luồng, không sửa timing/clock/voltage/buffer/thuật toán/return code.
+- Không log mật khẩu/hash, khóa riêng, raw public key/comment, cookie, token phiên, SSID, IP, MAC, serial, VID/PID, tên thiết bị USB, full env/cmdline, cấu hình thô hay nội dung gói/URB. Ngoại lệ duy nhất: `SSH_HOSTKEY` chỉ ghi fingerprint SHA256 công khai của host key OpenSSH (token `SHA256:...` hoặc `unavailable`), không ghi nội dung khóa/comment. Không log per-packet/per-URB/per-IRQ; sự kiện lặp dùng `pr_info_ratelimited`. Không thêm timer tần số cao, không đọc/ghi thanh ghi ngoài luồng, không sửa timing/clock/voltage/buffer/thuật toán/return code.
 
 ## 2. Log người dùng và mốc boot
 
@@ -20,18 +20,19 @@ Helper: `custom-rootfs/lib/mx4dbg.sh` — `mx4dbg()` (dòng ~12) và `mx4dbg_con
 |---|---|---|---|
 | `custom-rootfs/etc/uci-defaults/99-mx4200v1-custom:10,14,19,23,26,34-58,64,68,71` | `UCI_SKIP`, `UCI_START`, `UCI_HTTPS`, `UCI_SQM`, `UCI_DONE`, `UCI_FAIL` | UCI defaults: marker cũ, bật redirect HTTPS, đổi queue `sqm.eth1` stock sang `ppe_cake.qos` (hoặc giữ queue user), lỗi từng stage, hoàn tất marker. Không log raw config. | Boot lần đầu (hoặc retry nếu commit lỗi) |
 | `custom-rootfs/etc/rc.local:3` | hook `mx4dbg-snapshot boot` | Chạy một lần cuối init; lỗi bị bỏ qua; không sửa hành vi stock khác. | Cuối init |
-| `custom-rootfs/usr/sbin/mx4dbg-snapshot:176` | `BOOT phase=init` | Đánh dấu boot snapshot đã chạy (one-shot qua `/tmp/.mx4dbg_boot_done`). | Cuối init |
-| `mx4dbg-snapshot:log_identity:31` | `IDENT` | `model`, `release`, `revision` (không dump file release). | Cuối init |
-| `mx4dbg-snapshot:log_bootpart:43` | `BOOTPART slot=1|2|unknown` | `fw_printenv -n boot_part`, chỉ log khi đúng 1/2; không log full env. | Cuối init |
-| `mx4dbg-snapshot:log_ubi_overlay:53` | `UBI_OVERLAY` | Số UBI volume, `overlay` mount yes/no, số MTD. | Cuối init |
-| `mx4dbg-snapshot:log_pstore:61` | `PSTORE` | Số entry `/sys/fs/pstore`, `ramoops` module hiện diện; không đọc nội dung pstore. | Cuối init |
-| `mx4dbg-snapshot:log_wifi:80` | `WIFI` | `nss_mod`, `marker`, số NSS debugfs dir, `ath11k_mod`, số `ieee80211` phy, số remoteproc và đang running. Không SSID/MAC. | Cuối init + 15/60/180 s |
-| `mx4dbg-snapshot:log_usb:91` | `USB` | Module dwc3/xhci/usb-storage/uas hiện diện, số USB device, số PHY. Không tên/serial/VID/PID/địa chỉ. | Cuối init |
-| `mx4dbg-snapshot:log_wan_svc:108` | `WAN state=up|down|other|not_up|unknown` | Trạng thái `operstate` của WAN hoặc boolean `ietf`; không IP/MAC. | Cuối init + 15/60/180 s |
-| `mx4dbg-snapshot:log_wan_svc:112` | `EDMA_PPE` | `firewall.@defaults[0].flow_offloading_hw` / `flow_offloading`. | Cuối init + 15/60/180 s |
-| `mx4dbg-snapshot:log_wan_svc:119` | `SVC` | `sqm.enabled/script/qdisc`, `pbr.enabled`, `adblock-fast.enabled` (boolean/tên script). | Cuối init + 15/60/180 s |
-| `mx4dbg-snapshot:log_drivers:143` | `DRV` | `cpufreq` kHz, số thermal zone + max mC, watchdog count/state, số I2C device/LED/gpiochip/hci. Không đọc thanh ghi, chỉ sysfs. | Cuối init + 15/60/180 s |
-| `mx4dbg-snapshot:log_res:167` | `RES phase=post15|post60|post180` | RAM (`MemTotal/MemAvailable/SwapTotal/SwapFree`), loadavg 1/5/15, CPU busy % mẫu 1 s trong tiến trình nền, `zram0/disksize`. | 15 s, 60 s, 180 s sau boot (hữu hạn, sau đó thoát) |
+| `custom-rootfs/usr/sbin/mx4dbg-snapshot:199` | `BOOT phase=init` | Đánh dấu boot snapshot đã chạy (one-shot qua `/tmp/.mx4dbg_boot_done`). | Cuối init |
+| `mx4dbg-snapshot:log_identity:32` | `IDENT` | `model`, `release`, `revision` (không dump file release). | Cuối init |
+| `mx4dbg-snapshot:log_ssh_hostkey:35-54` (event `:54`; gọi boot `:201`, post `:223`) | `SSH_HOSTKEY fp=SHA256:...` hoặc `fp=unavailable` | Chỉ kiểm tra `/etc/ssh/ssh_host_ed25519_key.pub` là file regular, không symlink; gọi `/usr/bin/ssh-keygen -l -E sha256 -f` (không mở private); xác nhận đúng bit/type `(ED25519)`, một dòng, token `SHA256:` + 43 ký tự base64 OpenSSH (`A-Za-z0-9+/`); chỉ log token hoặc `unavailable`. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_bootpart:66` | `BOOTPART slot=1|2|unknown` | `fw_printenv -n boot_part`, chỉ log khi đúng 1/2; không log full env. | Cuối init |
+| `mx4dbg-snapshot:log_ubi_overlay:76` | `UBI_OVERLAY` | Số UBI volume, `overlay` mount yes/no, số MTD. | Cuối init |
+| `mx4dbg-snapshot:log_pstore:84` | `PSTORE` | Số entry `/sys/fs/pstore`, `ramoops` module hiện diện; không đọc nội dung pstore. | Cuối init |
+| `mx4dbg-snapshot:log_wifi:103` | `WIFI` | `nss_mod`, `marker`, số NSS debugfs dir, `ath11k_mod`, số `ieee80211` phy, số remoteproc và đang running. Không SSID/MAC. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_usb:114` | `USB` | Module dwc3/xhci/usb-storage/uas hiện diện, số USB device, số PHY. Không tên/serial/VID/PID/địa chỉ. | Cuối init |
+| `mx4dbg-snapshot:log_wan_svc:131` | `WAN state=up|down|other|not_up|unknown` | Trạng thái `operstate` của WAN hoặc boolean `ietf`; không IP/MAC. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_wan_svc:135` | `EDMA_PPE` | `firewall.@defaults[0].flow_offloading_hw` / `flow_offloading`. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_wan_svc:142` | `SVC` | `sqm.enabled/script/qdisc`, `pbr.enabled`, `adblock-fast.enabled` (boolean/tên script). | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_drivers:166` | `DRV` | `cpufreq` kHz, số thermal zone + max mC, watchdog count/state, số I2C device/LED/gpiochip/hci. Không đọc thanh ghi, chỉ sysfs. | Cuối init + 15/60/180 s |
+| `mx4dbg-snapshot:log_res:190` | `RES phase=post15|post60|post180` | RAM (`MemTotal/MemAvailable/SwapTotal/SwapFree`), loadavg 1/5/15, CPU busy % mẫu 1 s trong tiến trình nền, `zram0/disksize`. | 15 s, 60 s, 180 s sau boot (hữu hạn, sau đó thoát) |
 
 Lịch post-boot: `mx4dbg-snapshot boot` spawn nền: `sleep 15 -> post15; sleep 45 -> post60; sleep 120 -> post180` (có thể override `MX4DBG_SLEEP1/2/3` chỉ khi test offline); đúng 3 lần `RES`, không vòng lặp vô hạn.
 
@@ -149,9 +150,36 @@ logread | grep -E 'evt=(WIFI|USB|NSS|EDMA|PPE|ATH11K|WCSS|UPG)'
 dmesg | grep -E 'evt=(USB|NSS|EDMA|PPE|NAND|WCSS|ATH11K|CPUFREQ|CPR4|WDT|TSENS|ZRAM|I2C|LED)'
 ```
 
-### 6.1 Thu log qua SSH chỉ trên tuyến Ethernet đã xác minh
+### 6.1 Xác minh host key OpenSSH qua LuCI System Log (HTTPS đã pin)
 
-**Cảnh báo**: không dùng địa chỉ mặc định `192.168.1.1` làm đích SSH, vì máy quản trị có thể đang có gateway WiFi khác cũng dùng IP đó. Chỉ dùng SSH khi ảnh đã có SSH hợp lệ (khóa/mật khẩu do người dùng tự cấu hình); ảnh debug mặc định **không** cho root đăng nhập SSH bằng mật khẩu/rỗng (xem mục 1 tài liệu custom). Không bật SSH, không đổi cấu hình mạng/flash, không dùng `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null` hay tự động chấp nhận host key mới/đổi sau flash.
+Ảnh debug dùng OpenSSH (`openssh-server` + `openssh-keygen`); `/etc/init.d/sshd` (S50, chạy trước `rc.local`/S95done) tạo `/etc/ssh/ssh_host_ed25519_key` và file công khai `/etc/ssh/ssh_host_ed25519_key.pub` bằng `/usr/bin/ssh-keygen -N '' -t ed25519 -f ...`; `/etc/ssh/sshd_config` dùng `HostKey /etc/ssh/ssh_host_ed25519_key`. `mx4dbg-snapshot` chỉ đọc file `.pub` cố định, không mở private, và ghi `MX4DBG ... evt=SSH_HOSTKEY fp=SHA256:...` (hoặc `fp=unavailable`) vào syslog RAM tại boot và 15/60/180 s. LuCI System Log (`admin/status/logs/syslog` → `LogreadBox` → `/usr/libexec/syslog-wrapper` → `/sbin/logread -e ^`) đọc chính syslog RAM này.
+
+Trước khi tin fingerprint mới, phải xác minh kênh HTTPS bằng SPKI đã lưu từ trước; không lấy chứng chỉ/SPKI từ kết nối mới làm tin cậy:
+
+1. Trên máy quản trị cắm Ethernet, xác minh tuyến/neighbor theo mục 6.2.
+2. So SPKI SHA-256 của `https://${ROUTER_LAN_IP}:443` với SPKI backup đã tin cậy. `BACKUP_CERT` phải là cert backup đã có từ trước, không phải cert lấy từ kết nối hiện tại:
+
+```sh
+BACKUP_CERT="${BACKUP_CERT:?duong dan cert backup da tin cay}"
+pin_backup=$(openssl x509 -in "$BACKUP_CERT" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
+pin_live=$(openssl s_client -connect "${ROUTER_LAN_IP}:443" -servername "${ROUTER_LAN_IP}" </dev/null 2>/dev/null | openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
+[ -n "$pin_backup" ] && [ "$pin_live" = "$pin_backup" ] || { echo "SPKI mismatch: STOP"; exit 1; }
+```
+
+   Nếu không có cert backup, không tính được/không khớp SPKI, hoặc trình duyệt báo lỗi chứng chỉ khác backup: **dừng**, không đăng nhập LuCI, không tin log/fingerprint từ kênh đó. Chỉ tiếp tục khi SPKI khớp backup; nếu dùng curl để kiểm tra thì phải kèm `--pinnedpubkey "sha256//${pin_backup}"`, không dùng `curl -k` đơn thuần.
+3. Mở `https://${ROUTER_LAN_IP}/` → mục **System Log** (menu `System Log`, đường dẫn `admin/status/logs/syslog`). Lọc `MX4DBG` và tìm `evt=SSH_HOSTKEY`. Giá trị hợp lệ duy nhất là `fp=SHA256:...` (Ed25519); `fp=unavailable` nghĩa là không thể xác minh (thiếu/symlink/sai loại/lỗi keygen) → **không SSH**, dùng serial console hoặc kiểm tra lại.
+4. Khi SSH lần đầu tới ảnh mới, dùng đúng alias và ép Ed25519 để so fingerprint hiển thị với `fp` đọc từ LuCI đã pin:
+
+```sh
+ssh -4 -b "${HOST_ETH_IP}" -o HostKeyAlias=mx4200v1-debug-lan -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=ask -o UpdateHostKeys=no root@"${ROUTER_LAN_IP}"
+```
+
+   Chỉ nhập `yes` khi fingerprint hiển thị **trùng khớp từng ký tự** với `fp` trên LuCI đã pin; đây là cách thêm khóa mới vào `known_hosts` cho alias `mx4200v1-debug-lan`. Không dùng `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`, không tự động trả lời yes, không chép khóa cũ từ trước khi flash (kể cả `MX4200v1-admin.txt`/known_hosts cũ), không tin `ssh-keyscan` chưa đối chiếu. Nếu fingerprint khác, `unavailable`, hoặc không đọc được LuCI đã pin: dừng, không SSH.
+5. Sau khi đã thêm và xác minh, các lệnh thu log dùng `StrictHostKeyChecking=yes` với cùng `HostKeyAlias` (mục 6.2). Nếu nhiều mốc `SSH_HOSTKEY` cho giá trị khác nhau hoặc đổi giữa chừng: không tin, không SSH; điều tra qua serial.
+
+### 6.2 Thu log qua SSH chỉ trên tuyến Ethernet đã xác minh
+
+**Cảnh báo**: không dùng địa chỉ mặc định `192.168.1.1` làm đích SSH, vì máy quản trị có thể đang có gateway WiFi khác cũng dùng IP đó. Chỉ dùng SSH khi ảnh đã có SSH hợp lệ (khóa/mật khẩu do người dùng tự cấu hình); ảnh debug mặc định **không** cho root đăng nhập SSH bằng mật khẩu/rỗng (xem mục 1 tài liệu custom). Không bật SSH, không đổi cấu hình mạng/flash, không dùng `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null` hay tự động chấp nhận host key mới/đổi sau flash. Chỉ dùng SSH sau khi đã xác minh fingerprint OpenSSH qua LuCI System Log HTTPS đã pin theo mục 6.1; nếu không, dừng.
 
 Thực hiện trên máy quản trị đã cắm cáp Ethernet vào LAN MX4200v1 (không dùng WiFi của máy quản trị cho phiên này):
 
@@ -167,24 +195,20 @@ ip -4 route get "${ROUTER_LAN_IP}" from "${HOST_ETH_IP}"   # phải hiện "dev 
 ip -4 neigh show to "${ROUTER_LAN_IP}" dev "${HOST_ETH_IF}" # phải có lladdr đúng thiết bị (không dán MAC vào log)
 ```
 
-Chỉ tiếp tục nếu `ip -4 route get` hiện đúng `dev ${HOST_ETH_IF}` và `src ${HOST_ETH_IP}`, và neighbor khớp thiết bị MX4200v1 đã biết. Nếu không xác nhận được tuyến/neighbor: **không SSH**; dùng trực tiếp LuCI → System → System Log (hoặc `logread` qua serial console) trên tuyến đã xác minh, lọc/copy các dòng `MX4DBG`.
+Chỉ tiếp tục nếu `ip -4 route get` hiện đúng `dev ${HOST_ETH_IF}` và `src ${HOST_ETH_IP}`, và neighbor khớp thiết bị MX4200v1 đã biết. Nếu không xác nhận được tuyến/neighbor: **không SSH**; dùng trực tiếp LuCI System Log qua HTTPS đã đối chiếu SPKI theo mục 6.1 (hoặc `logread` qua serial console) trên tuyến đã xác minh, lọc/copy các dòng `MX4DBG`.
 
-Khi đã có SSH hợp lệ và đã xác minh tuyến, dùng `ssh -b` theo IPv4 Ethernet hiện tại và `HostKeyAlias` riêng thiết bị (không trùng tên/địa chỉ với gateway WiFi cùng IP):
+Khi đã có SSH hợp lệ, đã xác minh tuyến và đã đối chiếu `SSH_HOSTKEY` qua LuCI HTTPS pin (mục 6.1), dùng `ssh -b` theo IPv4 Ethernet hiện tại và `HostKeyAlias` riêng thiết bị (không trùng tên/địa chỉ với gateway WiFi cùng IP):
 
 ```sh
-# Lần đầu: xác minh fingerprint host key qua kênh tin cậy (serial/LuCI đã xác minh) rồi mới thêm
-# known_hosts cho alias này; không bỏ qua kiểm tra host key.
-ssh -4 -b "${HOST_ETH_IP}" \
-    -o HostKeyAlias=mx4200v1-debug-lan \
-    -o StrictHostKeyChecking=yes \
-    root@"${ROUTER_LAN_IP}" 'logread | grep MX4DBG' > mx4200-debug-syslog.txt
-ssh -4 -b "${HOST_ETH_IP}" \
-    -o HostKeyAlias=mx4200v1-debug-lan \
-    -o StrictHostKeyChecking=yes \
-    root@"${ROUTER_LAN_IP}" 'dmesg | grep MX4DBG' > mx4200-debug-dmesg.txt
+# Lần đầu: chỉ nhập yes khi fingerprint hiển thị trùng fp=... đọc từ LuCI HTTPS đã pin (mục 6.1).
+ssh -4 -b "${HOST_ETH_IP}" -o HostKeyAlias=mx4200v1-debug-lan -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=ask -o UpdateHostKeys=no root@"${ROUTER_LAN_IP}"
+
+# Sau khi alias đã được xác minh và thêm vào known_hosts:
+ssh -4 -b "${HOST_ETH_IP}" -o HostKeyAlias=mx4200v1-debug-lan -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes root@"${ROUTER_LAN_IP}" 'logread | grep MX4DBG' > mx4200-debug-syslog.txt
+ssh -4 -b "${HOST_ETH_IP}" -o HostKeyAlias=mx4200v1-debug-lan -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes root@"${ROUTER_LAN_IP}" 'dmesg | grep MX4DBG' > mx4200-debug-dmesg.txt
 ```
 
-- Sau khi flash ảnh mới, host key SSH có thể đổi; **không** tự xóa/chấp nhận key mới. Chỉ cập nhật `known_hosts` cho alias `mx4200v1-debug-lan` sau khi xác minh fingerprint mới qua kênh tin cậy. Nếu không xác minh được, không SSH; dùng LuCI System Log/serial trên tuyến đã xác minh.
+- Sau khi flash ảnh mới, host key OpenSSH có thể đổi (khóa trong `MX4200v1-admin.txt`/known_hosts cũ không được mặc định đúng); **không** tự xóa/chấp nhận key mới. Chỉ thêm/cập nhật `known_hosts` cho alias `mx4200v1-debug-lan` sau khi fingerprint Ed25519 hiển thị trùng `fp` của `SSH_HOSTKEY` đọc qua LuCI System Log HTTPS đã đối chiếu SPKI (mục 6.1). Nếu `fp=unavailable`, không đọc được LuCI, SPKI không khớp, hoặc fingerprint khác: không SSH; dùng serial console trên tuyến đã xác minh.
 - Không đưa mật khẩu/khóa vào lệnh; không bật remote syslog (không đổi cấu hình mạng/flash). Trong ramfs/sysupgrade, log `UPG_*` ra console/kmsg; nếu cần lưu, chụp serial console hoặc đọc `logread`/`dmesg` trước khi reboot (RAM). Log mất khi reboot; pstore/ramoops chỉ được kiểm tra hiện diện, không được dùng để lưu log MX4DBG.
 
 ## 7. Hướng dẫn đo USB đọc không phá dữ liệu (chỉ sau khi tự flash, không thực hiện bởi agent)
@@ -231,7 +255,7 @@ dd if=/dev/${SD} of=/dev/null bs=1M count=512 iflag=direct
 
 ## 9. Bằng chứng build/debug và kiểm chứng
 
-### 9.1 Bản build DEBUG đã kiểm chứng
+### 9.1 Bản build DEBUG trước (6197974752, giữ nguyên)
 
 - **Nhánh/commit code**: `mx4200v1-custom-debug`, commit code `6197974752` (trên nền `e030101f21`/code thường `69df23a30b`); commit tài liệu sau đó chỉ sửa `DEBUG-LOGS.md`. Revision trong ảnh/metadata: `r0+39718-6197974752`.
 - **Build**: WSL Debian 13 (trixie), user `taan`, incremental thật trong cây đã có cache (không `make clean`/không build lại từ đầu, không chạy trùng); `SOURCE_DATE_EPOCH=1797642806`. Kernel được prepare lại do tăng patch hash, áp `0990`/`0991`; mac80211 patch `999` áp vào backports; NSS/EDMA/PPE source trong fork được biên dịch lại; kết quả `exit=0`, `VERIFY OK`.
@@ -270,3 +294,20 @@ dd if=/dev/${SD} of=/dev/null bs=1M count=512 iflag=direct
 - **Dòng tham chiếu driver** (tại commit `6197974752`): `nss_core.c:448,451,534,749,856,861,882,926,933,944,947,984,999,1004,1009,1019,1029,1053,1084,1462,1601`; `nss_meminfo.c:365,367`; `nss_ring.c:619,634,946,950`; `nss_wifili.c:245,361,409,1173,2561,2712,2744,2749,2767,2806,2845`; `qca_edma.c:376,2669,2847,4428,4433,4459,4506,4535,5051,5066`; `qca_ppe_main.c:1081,1785,1860,3113,3122,3142,3177,3463,3474`; `qca_ppe_flow_offload.c:2307`. Kernel driver patch thêm: `0990-mx4dbg-usb-core-xhci-dwc3-storage-phy.patch` (dwc3-qcom/core/host, xhci-plat/hub, core/hub, uas/usb-storage, phy qmp/qusb2), `0991-mx4dbg-soc-mtd-wcss-clocks-thermal-storage.patch` (qcom_nandc, qcom_q6v5_wcss_sec, qcom-cpufreq-nvmem, cpr4, qcom-wdt, tsens, zram, i2c-qup, leds-pca963x), `999-mx4dbg-ath11k-lifecycle.patch` (ath11k core/ahb/qmi).
 - **Giới hạn**: chưa flash/chạy trên phần cứng thật; mọi kiểm chứng là tĩnh/build/offline mock/cross-check. Không đo tốc độ USB thực hay NSS runtime trên router (theo yêu cầu không chạm router/không ghi USB); log USB chỉ cho biết link negotiated và driver storage/UAS, còn throughput phải đo đọc BusyBox-compatible `dd if=/dev/$SD of=/dev/null bs=1M count=... iflag=direct` sau khi tự flash. Log `UPG_*` không thấy bước flash đầu từ firmware official. Log nằm RAM/kmsg, mất khi reboot; không dùng pstore để lưu log.
 
+### 9.2 Bản build DEBUG mới thêm SSH_HOSTKEY (c010692041)
+
+- **Nhánh/commit code**: `mx4200v1-custom-debug`, commit code `844a6542ac` (thêm `SSH_HOSTKEY`, verifier, mock) và `c010692041` (sửa điều kiện verifier default `/usr/bin/ssh-keygen`); commit tài liệu sau đó chỉ cập nhật `DEBUG-LOGS.md`. Revision trong ảnh/metadata: `r0+39722-c010692041`; `profiles.json` `git_commit=c01069204127d32498d3e8120971b775750f4081`.
+- **Build incremental**: WSL Debian 13 (trixie), `PATH` có `local-tools/bin` cho `gawk`/`wget` host; `bash scripts/mx4200v1-custom/build.sh` (không `make clean`), `SOURCE_DATE_EPOCH=1797642806`; kết quả `BUILD_SH_EXIT=0`, `VERIFY OK`.
+- **Ảnh debug mới xuất riêng** (không ghi đè ảnh cũ):
+  - `E:\wifi-free-blan\firmware\candidates\mx4200v1-custom-debug-c010692041\openwrt-mx4200v1-debug-qualcommax-ipq807x-linksys_mx4200v1-squashfs-sysupgrade.bin`
+  - size `22446373` byte; SHA-256 `9f52c5233b7f8856b8f84405b148585882d1ba9136bebf3b694913482c472588`.
+  - `sha256sums` trong candidate: `config.buildinfo` `eecc1559222de949b5dc5fed485e44d7056012e562505a2ecc3f5bd5e88d7671`; `sysupgrade-metadata.json` `df0e55cf9e6559c754e1b977f05b2c5f8bbde07fc3aef024c157306acfc6104c`; `verify-artifacts.log` kết thúc `VERIFY OK`.
+- **Nhãn/metadata**: `DISTRIB_ID='OpenWrt-MX4200v1-Debug'`, `DISTRIB_RELEASE='debug-1.0'`; metadata `metadata_version 1.1`, `compat_version 1.0`, `supported_devices ["linksys,mx4200v1"]`, `dist OpenWrt-MX4200v1-Debug`, `version debug-1.0`, `target qualcommax/ipq807x`, `board linksys_mx4200v1`, `revision r0+39722-c010692041`.
+- **FIT kernel**: `5959432` byte ≤ `6291456`, headroom `332024`, magic `d00dfeed`, delta so mốc tham chiếu `-189576`; `verify-artifacts.sh` báo `FIT kernel OK`; checker Bun xác nhận `fit_limit`, `fit_structure`, `fit_hash` (4 hash).
+- **Rootfs verification**: `verify-rootfs.py` PASS các kiểm tra mới: `mx4dbg-snapshot` có `SSH_HOSTKEY`, gọi ở boot + post; file snapshot trong SquashFS có `SSH_KEYGEN="${MX4DBG_SSH_KEYGEN:-/usr/bin/ssh-keygen}"`, `ssh_host_ed25519_key.pub`, `ssh-keygen -l -E sha256 -f "$pub"`, `fp="unavailable"`; `/etc/init.d/sshd` sinh key bằng `/usr/bin/ssh-keygen -N '' -t $type -f $key`, `/etc/ssh/sshd_config` có `HostKey /etc/ssh/ssh_host_ed25519_key`, symlink `usr/bin/ssh-keygen -> /usr/libexec/ssh-keygen-openssh`; chuỗi LuCI System Log (`luci-mod-status` `syslog.js`/menu/ACL, `syslog-wrapper` → `/sbin/logread -e ^`, `/sbin/logd`, symlink `logread -> /usr/libexec/logread-ubox`, `logger -> busybox`) hiện diện; marker kernel/module và `cmp` nss/platform vẫn OK; output `VERIFY OK`.
+- **Mock tests**: `UPGRADE MOCK OK`, `NSS-WIFI MOCK OK`, `MX4DBG MOCK OK`, `OFFLINE DEFAULTS OK` đều PASS. `mx4dbg-mock.sh` thêm test khóa công khai test thật (Ed25519 + RSA) và fake keygen: chỉ log token `fp=SHA256:...` (gồm token có `+`/`/`), không log raw pub/comment/private decoy/stderr; thiếu `.pub`, symlink, sai loại RSA, malformed, keygen lỗi/thiếu, token sai độ dài, sai type, nhiều dòng đều chỉ log `fp=unavailable`; boot + 3 mốc post ghi đúng 4 lần `SSH_HOSTKEY`; logger fail fallback kmsg vẫn chỉ token; exit luôn 0.
+- **Checker Bun độc lập toàn bộ SquashFS**:
+  - `bun recovery/mx4200v1-check/check-sysupgrade.ts <new.bin> --sha256 9f52c5233b7f8856b8f84405b148585882d1ba9136bebf3b694913482c472588` → `PASS`; fwtool `FWx0` metadata 293 JAMCRC `0xbb5fc1c2`; tar layout/CONTROL OK; FIT 5959432 bytes headroom 332024, 4 FIT hashes verified; squashfs 4.0 xz bytes_used `16474842`, padding zero; `FLASH_ELIGIBLE: NO`.
+  - `bun recovery/mx4200v1-check/verify-squashfs-rootfs.ts <new.bin> --sha256 9f52c523...` → `PASS`; `rootfs_full_read`: 154 dirs, 1290 regular files (54993637 bytes), 277 symlinks (4106 bytes), 1 special char device `dev/console` (không tạo), 1723/1723 inodes, 58/58 fragments, 17 metadata + 243 data blocks; regular content SHA-256 `f6fa53fc09e558b795419f3b50f7f99e1e0b2b82517538f3173b26338e9740f4`; tree digest `fd9f1f9720b9bda91627b169449709afe5f3df7273f1eec3f1c61e6d26a165ef`; `FLASH_ELIGIBLE: NO`.
+- **Ảnh cũ giữ nguyên**: debug `6197974752` vẫn SHA-256 `39976e90dc25670615c50615ead041d5786864ad060e3d2fe9b0567f1149df73`; custom `69df23a30b` vẫn `b8628aab594c53e2d6ae1753cf717b2a770cece76fede908b5be64a6cc1afecd`. Không chạm router, không flash; chỉ kiểm tra offline.
+- **Review offline / giới hạn**: không thấy lỗi nghiêm trọng ngăn build trong instrumentation cũ; `log_ssh_hostkey` chỉ đọc `.pub`, validate chặt một dòng/type/token, mọi lỗi nuốt và không đổi exit; `ssh-keygen` chạy đồng bộ ngắn ở boot + 3 mốc hữu hạn, không sleep thêm. Chưa test phần cứng thật/không có UART; nếu `SSH_HOSTKEY` là `unavailable` hoặc fingerprint không khớp thì không được tin khóa mới/không SSH. Trước khi flash vẫn cần xác nhận thiết bị, slot, backup, khôi phục và phê duyệt rõ ràng; offline PASS không phải authorization.
