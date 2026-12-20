@@ -23,6 +23,7 @@
 
 #include "nss_fw.h"
 #include "nss_diag.h"
+#include "nss_csum_obs.h"
 
 /* Ring geometry. The index page always describes 16 host-to-firmware and 15
  * firmware-to-host slots whatever the SoC populates, so the arrays are sized
@@ -161,6 +162,8 @@ struct n2h_descriptor {
 
 static_assert(sizeof(struct h2n_descriptor) == 32);
 static_assert(sizeof(struct n2h_descriptor) == 32);
+static_assert(offsetof(struct n2h_descriptor, bit_flags) == 14);
+static_assert(offsetof(struct n2h_descriptor, buffer_type) == 16);
 
 struct h2n_desc_if_meta {
 	u32 desc_addr;
@@ -447,6 +450,9 @@ struct nss_core {
 
 	/* Debug-only SOS/refill counters; type is aligned to a cacheline. */
 	struct nss_diag diag;
+
+	/* Observer-only N2H checksum flags, per data queue cacheline. */
+	struct nss_csum_obs csum_obs;
 
 	/* Every buffer lent to the firmware, so that halting the core can
 	 * take them back. The descriptor that lent one cannot be used for
