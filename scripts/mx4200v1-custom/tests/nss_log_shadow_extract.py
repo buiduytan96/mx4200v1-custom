@@ -57,6 +57,8 @@ def main():
         "static void nss_log_shadow_take(",
         "static bool nss_log_shadow_take(",
         "static enum hrtimer_restart nss_log_shadow_tick(",
+        "static void nss_log_shadow_free(",
+        "int nss_log_shadow_init(",
         "void nss_log_shadow_start(",
         "void nss_log_shadow_stop(",
         "static void nss_log_walk(",

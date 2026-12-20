@@ -13,6 +13,7 @@
  */
 
 #include <linux/cleanup.h>
+#include <linux/gfp.h>
 #include <linux/interrupt.h>
 #include <linux/of_irq.h>
 #include <linux/etherdevice.h>
@@ -404,12 +405,30 @@ static enum hrtimer_restart nss_log_shadow_tick(struct hrtimer *t)
 	return HRTIMER_RESTART;
 }
 
+static void nss_log_shadow_free(void *data)
+{
+	struct nss_core *core = data;
+	size_t bytes = NSS_LOG_SHADOW_ENTRIES * sizeof(*core->shadow);
+
+	if (!core->shadow)
+		return;
+
+	free_pages_exact(core->shadow, bytes);
+	core->shadow = NULL;
+}
+
 int nss_log_shadow_init(struct nss_core *core)
 {
-	core->shadow = devm_kcalloc(core->dev, NSS_LOG_SHADOW_ENTRIES,
-				    sizeof(*core->shadow), GFP_KERNEL);
+	size_t bytes = NSS_LOG_SHADOW_ENTRIES * sizeof(*core->shadow);
+	int ret;
+
+	core->shadow = alloc_pages_exact(bytes, GFP_KERNEL | __GFP_ZERO);
 	if (!core->shadow)
 		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(core->dev, nss_log_shadow_free, core);
+	if (ret)
+		return ret;
 
 	spin_lock_init(&core->shadow_lock);
 	hrtimer_setup(&core->shadow_timer, nss_log_shadow_tick, CLOCK_MONOTONIC,

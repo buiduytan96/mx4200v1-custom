@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 typedef unsigned char u8;
 typedef unsigned int u32;
@@ -46,11 +47,14 @@ struct nss_core {
 	spinlock_t shadow_lock;
 	struct device *dev;
 };
+#define SHADOW_BYTES (NSS_LOG_SHADOW_ENTRIES * sizeof(struct nss_log_entry))
 
 static unsigned int nss_log_poll_us = 200;
 static u64 fake_now;
 static int callbacks, starts, cancels, forwards;
 static u64 forward_interval;
+static int event_seq, cancel_event, free_event;
+static int spin_lock_inits, timer_setups;
 static char out_buf[65536];
 static size_t out_len;
 static char err_buf[65536];
@@ -102,6 +106,7 @@ static int hrtimer_cancel(struct hrtimer *t)
 	int was = t->active;
 
 	t->active = 0;
+	cancel_event = ++event_seq;
 	cancels++;
 	return was;
 }
@@ -111,6 +116,22 @@ static u64 hrtimer_forward_now(struct hrtimer *t, ktime_t iv)
 	forwards++;
 	forward_interval = iv;
 	return 0;
+}
+static void spin_lock_init(spinlock_t *lock)
+{
+	lock->held = 0;
+	spin_lock_inits++;
+}
+static void hrtimer_setup(struct hrtimer *t,
+			  enum hrtimer_restart (*fn)(struct hrtimer *),
+			  int clock_id, int mode)
+{
+	(void)fn;
+	(void)clock_id;
+	(void)mode;
+	t->active = 0;
+	t->expires = 0;
+	timer_setups++;
 }
 static void append(char *b, size_t *n, size_t cap, const char *fmt, va_list ap)
 {
@@ -141,6 +162,111 @@ static void dev_err(struct device *d, const char *fmt, ...)
 	va_start(ap, fmt);
 	append(err_buf, &err_len, sizeof(err_buf), fmt, ap);
 	va_end(ap);
+}
+
+#define GFP_KERNEL 0x10U
+#define __GFP_ZERO 0x20U
+
+static int alloc_calls, alloc_fail, free_calls, double_free, bad_free;
+static int alloc_live;
+static size_t last_alloc_size, last_free_size;
+static unsigned int last_alloc_gfp;
+static void *last_alloc_ptr;
+
+static void *alloc_pages_exact(size_t size, unsigned int gfp_mask)
+{
+	void *p;
+
+	alloc_calls++;
+	last_alloc_size = size;
+	last_alloc_gfp = gfp_mask;
+	if (alloc_fail)
+		return NULL;
+	if (alloc_live) {
+		bad_free++;
+		return NULL;
+	}
+	p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+		 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED) {
+		bad_free++;
+		return NULL;
+	}
+	alloc_live = 1;
+	last_alloc_ptr = p;
+	return p;
+}
+
+static void free_pages_exact(void *virt, size_t size)
+{
+	free_calls++;
+	last_free_size = size;
+	free_event = ++event_seq;
+	if (!alloc_live) {
+		double_free++;
+		return;
+	}
+	if (virt != last_alloc_ptr || size != last_alloc_size) {
+		bad_free++;
+		return;
+	}
+	alloc_live = 0;
+	if (munmap(virt, size))
+		bad_free++;
+}
+
+#define MAX_FAKE_DEVRES 8
+struct fake_devres {
+	void (*action)(void *arg);
+	void *data;
+};
+static struct fake_devres fake_devres_list[MAX_FAKE_DEVRES];
+static int fake_devres_count, fake_devres_registered, fake_devres_released;
+static int fake_devres_fail, fake_devres_fail_calls;
+
+static int devm_add_action_or_reset(struct device *dev,
+				    void (*action)(void *arg), void *data)
+{
+	(void)dev;
+	if (fake_devres_fail) {
+		fake_devres_fail_calls++;
+		action(data);
+		return -ENOMEM;
+	}
+	if (fake_devres_count >= MAX_FAKE_DEVRES)
+		return -ENOMEM;
+	fake_devres_list[fake_devres_count].action = action;
+	fake_devres_list[fake_devres_count].data = data;
+	fake_devres_count++;
+	fake_devres_registered++;
+	return 0;
+}
+
+static void fake_devres_release_all(struct device *dev)
+{
+	(void)dev;
+	while (fake_devres_count > 0) {
+		struct fake_devres d = fake_devres_list[--fake_devres_count];
+
+		d.action(d.data);
+		fake_devres_released++;
+	}
+}
+
+static void reset_alloc_state(void)
+{
+	if (alloc_live) {
+		munmap(last_alloc_ptr, last_alloc_size);
+		alloc_live = 0;
+	}
+	alloc_calls = alloc_fail = free_calls = double_free = bad_free = 0;
+	last_alloc_size = last_free_size = 0;
+	last_alloc_gfp = 0;
+	last_alloc_ptr = NULL;
+	fake_devres_count = fake_devres_registered = fake_devres_released = 0;
+	fake_devres_fail = fake_devres_fail_calls = 0;
+	spin_lock_inits = timer_setups = 0;
+	event_seq = cancel_event = free_event = 0;
 }
 
 #include "nss_log_shadow_generated.h"
@@ -395,16 +521,126 @@ static void case_stop_restart(void)
 	expect_entries("restart-refilled", &c, 0, 1024);
 }
 
+static void case_exact_alloc_cleanup(void)
+{
+	struct nss_core c;
+	struct device dev = { 0 };
+	int rc;
+
+	/* Missing RAM: no devres registration, no free, pointer NULL. */
+	reset_alloc_state();
+	core_init(&c, MAX_RING);
+	c.dev = &dev;
+	c.shadow = NULL;
+	alloc_fail = 1;
+	rc = nss_log_shadow_init(&c);
+	expect_int("exact-no-ram", "rc", rc, -ENOMEM);
+	expect_int("exact-no-ram", "alloc calls", alloc_calls, 1);
+	expect_int("exact-no-ram", "alloc size", (long long)last_alloc_size,
+		   (long long)SHADOW_BYTES);
+	expect_int("exact-no-ram", "gfp flags", (long long)last_alloc_gfp,
+		   (long long)(GFP_KERNEL | __GFP_ZERO));
+	expect_int("exact-no-ram", "free calls", free_calls, 0);
+	expect_int("exact-no-ram", "devres count", fake_devres_count, 0);
+	expect_int("exact-no-ram", "pointer null", c.shadow == NULL, 1);
+	expect_int("exact-no-ram", "spin init", spin_lock_inits, 0);
+	expect_int("exact-no-ram", "timer setup", timer_setups, 0);
+
+	/* devres registration failure: kernel helper calls reset action once. */
+	reset_alloc_state();
+	core_init(&c, MAX_RING);
+	c.dev = &dev;
+	c.shadow = NULL;
+	fake_devres_fail = 1;
+	rc = nss_log_shadow_init(&c);
+	expect_int("exact-devres-fail", "rc", rc, -ENOMEM);
+	expect_int("exact-devres-fail", "alloc calls", alloc_calls, 1);
+	expect_int("exact-devres-fail", "free calls", free_calls, 1);
+	expect_int("exact-devres-fail", "free size",
+		   (long long)last_free_size, (long long)SHADOW_BYTES);
+	expect_int("exact-devres-fail", "double free", double_free, 0);
+	expect_int("exact-devres-fail", "bad free", bad_free, 0);
+	expect_int("exact-devres-fail", "reset calls",
+		   fake_devres_fail_calls, 1);
+	expect_int("exact-devres-fail", "devres count", fake_devres_count, 0);
+	expect_int("exact-devres-fail", "pointer null", c.shadow == NULL, 1);
+	expect_int("exact-devres-fail", "spin init", spin_lock_inits, 0);
+	expect_int("exact-devres-fail", "timer setup", timer_setups, 0);
+	/* Repeated cleanup must not free the pointer again. */
+	nss_log_shadow_free(&c);
+	expect_int("exact-devres-fail", "free calls after retry", free_calls, 1);
+	expect_int("exact-devres-fail", "double free after retry",
+		   double_free, 0);
+
+	/* Success: real extracted init/copy/read, then halt cancels before action. */
+	reset_alloc_state();
+	core_init(&c, MAX_RING);
+	c.dev = &dev;
+	c.shadow = NULL;
+	rc = nss_log_shadow_init(&c);
+	expect_int("exact-live", "rc", rc, 0);
+	expect_int("exact-live", "alloc calls", alloc_calls, 1);
+	expect_int("exact-live", "alloc size", (long long)last_alloc_size,
+		   (long long)SHADOW_BYTES);
+	expect_int("exact-live", "gfp flags", (long long)last_alloc_gfp,
+		   (long long)(GFP_KERNEL | __GFP_ZERO));
+	expect_int("exact-live", "pointer set", c.shadow == last_alloc_ptr, 1);
+	expect_int("exact-live", "devres count", fake_devres_count, 1);
+	expect_int("exact-live", "devres registered",
+		   fake_devres_registered, 1);
+	expect_int("exact-live", "spin init", spin_lock_inits, 1);
+	expect_int("exact-live", "timer setup", timer_setups, 1);
+	expect_int("exact-live", "timer initially inactive",
+		   c.shadow_timer.active, 0);
+	expect_int("exact-live", "free before teardown", free_calls, 0);
+
+	nss_log_shadow_start(&c);
+	firmware_advance(&c, 3);
+	show(&c);
+	expect_int("exact-live", "held", c.shadow_held, 3);
+	expect_int("exact-live", "reader line 0", has_out("[0] line-0"), 1);
+	expect_int("exact-live", "reader line 2", has_out("[2] line-2"), 1);
+
+	/* nss_remove: debugfs removed, halt stops/cancels timer; devres frees later. */
+	nss_log_shadow_stop(&c);
+	expect_int("exact-live", "cancels before release", cancels, 1);
+	expect_int("exact-live", "timer inactive before release",
+		   c.shadow_timer.active, 0);
+	expect_int("exact-live", "cancel event before free", cancel_event > 0, 1);
+	expect_int("exact-live", "free before devres release", free_calls, 0);
+
+	fake_devres_release_all(&dev);
+	expect_int("exact-live", "free calls", free_calls, 1);
+	expect_int("exact-live", "free size", (long long)last_free_size,
+		   (long long)SHADOW_BYTES);
+	expect_int("exact-live", "free after cancel", free_event > cancel_event, 1);
+	expect_int("exact-live", "devres released", fake_devres_released, 1);
+	expect_int("exact-live", "devres count empty", fake_devres_count, 0);
+	expect_int("exact-live", "pointer cleared", c.shadow == NULL, 1);
+	expect_int("exact-live", "double free", double_free, 0);
+	expect_int("exact-live", "bad free", bad_free, 0);
+
+	/* No second action; direct retry and stop after free must stay safe. */
+	nss_log_shadow_free(&c);
+	nss_log_shadow_stop(&c);
+	expect_int("exact-live", "free calls after retry", free_calls, 1);
+	expect_int("exact-live", "double free after retry", double_free, 0);
+	expect_int("exact-live", "bad free after retry", bad_free, 0);
+}
+
 int main(void)
 {
 	case_no_early_stop();
 	case_full_by_tick_and_reader();
 	case_warning_dump_overwrite();
 	case_stop_restart();
+	case_exact_alloc_cleanup();
 	if (failures) {
 		fprintf(stderr, "NSS-LOG-SHADOW MOCK FAILED: %d failure(s)\n", failures);
 		return 1;
 	}
-	printf("NSS-LOG-SHADOW MOCK OK: real take/tick/start/stop/walk/show/dump; no early stop; full tick/reader; kept entries; warning/dump; restart\n");
+	printf("NSS-LOG-SHADOW MOCK OK: real take/tick/start/stop/walk/show/dump/"
+	       "init/cleanup; no early stop; full tick/reader; kept entries; "
+	       "warning/dump; restart; exact alloc/devres failure/no double free\n");
 	return 0;
 }
