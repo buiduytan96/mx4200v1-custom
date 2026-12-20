@@ -752,8 +752,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	struct nss_core *core = ctx->core;
 	struct nss_n2h_ring *ring;
 	struct nss_if_mem_map *map;
-	struct nss_csum_obs_batch csum_obs = { 0 };
-	struct nss_csum_diag_batch csum_diag = { 0 };
+	struct nss_csum_obs_batch csum_obs;
+	struct nss_csum_diag_batch csum_diag;
 	u32 nss_index, count;
 	int done = 0;
 	int qid, csum_qid;
@@ -766,9 +766,11 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	else
 		qid = ctx->cause - NSS_CAUSE_DATA_QUEUE_0 + 1;
 	csum_qid = qid - 1;
-	if (csum_qid >= 0)
+	if (csum_qid >= 0) {
+		csum_obs = (struct nss_csum_obs_batch){ 0 };
 		nss_csum_diag_poll_start(&core->csum_diag, csum_qid,
 					 &csum_diag);
+	}
 
 	ring = &core->n2h[qid];
 	map = core->if_map;
@@ -869,7 +871,7 @@ next:
 		done++;
 	}
 
-	if (csum_qid >= 0) {
+	if (csum_qid >= 0 && done) {
 		nss_csum_obs_flush(&core->csum_obs, csum_qid, &csum_obs);
 		nss_csum_diag_flush(&core->csum_diag, csum_qid, &csum_diag);
 	}

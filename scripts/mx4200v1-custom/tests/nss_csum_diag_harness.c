@@ -48,7 +48,16 @@ static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #endif
 
+#define nss_csum_obs_flush harness_real_obs_flush
 #include "nss_csum_obs.h"
+#undef nss_csum_obs_flush
+static int obs_flush_calls;
+static inline void nss_csum_obs_flush(struct nss_csum_obs *obs, int queue,
+				      const struct nss_csum_obs_batch *batch)
+{
+	obs_flush_calls++;
+	harness_real_obs_flush(obs, queue, batch);
+}
 
 #define NSS_RING_ENTRIES 128
 #define NSS_N2H_RINGS 5
@@ -346,7 +355,25 @@ static __wsum skb_checksum(const struct sk_buff *skb, int offset, int len,
 	harness_checksum_calls++;
 	return harness_csum_partial(skb->data + offset, len, csum);
 }
+#define nss_csum_diag_poll_start harness_real_diag_poll_start
+#define nss_csum_diag_flush harness_real_diag_flush
 #include "nss_csum_diag.h"
+#undef nss_csum_diag_poll_start
+#undef nss_csum_diag_flush
+static int diag_poll_start_calls, diag_flush_calls;
+static inline void nss_csum_diag_poll_start(const struct nss_csum_diag *diag,
+					    int queue,
+					    struct nss_csum_diag_batch *batch)
+{
+	diag_poll_start_calls++;
+	harness_real_diag_poll_start(diag, queue, batch);
+}
+static inline void nss_csum_diag_flush(struct nss_csum_diag *diag, int queue,
+				       const struct nss_csum_diag_batch *batch)
+{
+	diag_flush_calls++;
+	harness_real_diag_flush(diag, queue, batch);
+}
 struct net_device { int dummy; };
 struct napi_struct { int dummy; };
 struct nss_if_mem_map {
@@ -559,6 +586,7 @@ static inline void enable_irq(int irq)
 
 static void reset_stubs(void)
 {
+	obs_flush_calls = diag_poll_start_calls = diag_flush_calls = 0;
 	gro_calls = snoop_calls = unmap_calls = free_calls = refill_calls = 0;
 	wifili_take = 0;
 	harness_checksum_calls = harness_oob_calls = harness_gro_order = 0;
@@ -1278,6 +1306,60 @@ static void case_mixed_excluded_raw_rate(void)
 	       exp_mod[2], exp_mod[3]);
 }
 
+static void case_poll_batch_idle_skip(void)
+{
+	struct nss_core core;
+	struct nss_csum_diag_snapshot snap;
+	const struct nss_csum_diag_fixture *f = fx("ipv4_good_set");
+	u32 before;
+
+	/* Empty-buffer queue 0 is outside the four data queues. */
+	init_core(&core);
+	expect_int("qid0-batch", "poll return",
+		   poll_data(&core, 64, NSS_CAUSE_EMPTY_BUFFER_QUEUE), 0);
+	expect_int("qid0-batch", "poll_start", diag_poll_start_calls, 0);
+	expect_int("qid0-batch", "obs_flush", obs_flush_calls, 0);
+	expect_int("qid0-batch", "diag_flush", diag_flush_calls, 0);
+
+	/* Data poll with zero descriptors still advances sample_state once,
+	 * but has no batch to flush.
+	 */
+	init_core(&core);
+	before = core.csum_diag.q[0].sample_state;
+	expect_int("idle-data-batch", "poll return",
+		   poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_0), 0);
+	expect_int("idle-data-batch", "poll_start", diag_poll_start_calls, 1);
+	expect_int("idle-data-batch", "obs_flush", obs_flush_calls, 0);
+	expect_int("idle-data-batch", "diag_flush", diag_flush_calls, 0);
+	if (core.csum_diag.q[0].sample_state == before)
+		fail("idle-data-batch", "sample_state did not advance");
+	nss_csum_diag_read(&core.csum_diag, &snap);
+	expect_snap("idle-data-batch", "counters zero", &snap, 0,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 0);
+
+	/* Active data poll flushes once before napi_complete/enable_irq. */
+	init_core(&core);
+	core.csum_diag.q[0].sample_state = seed_for_target(0);
+	put_fixture(&core, 1, 0, f, NSS_N2H_BUFFER_PACKET);
+	publish_count(&core, 1, 1);
+	watch_core(&core);
+	expect_int("data-batch", "poll return",
+		   poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_0), 1);
+	expect_int("data-batch", "poll_start", diag_poll_start_calls, 1);
+	expect_int("data-batch", "obs_flush", obs_flush_calls, 1);
+	expect_int("data-batch", "diag_flush", diag_flush_calls, 1);
+	expect_int("data-batch", "checksum calls", harness_checksum_calls, 1);
+	expect_snap("data-batch", "flushed before complete", &snap_at_complete,
+		    0, NSS_CSUM_DIAG_V4_MATCH, 1);
+	expect_snap("data-batch", "flushed before enable", &snap_at_enable,
+		    0, NSS_CSUM_DIAG_V4_MATCH, 1);
+	nss_csum_diag_read(&core.csum_diag, &snap);
+	expect_snap("data-batch", "selected", &snap, 0,
+		    NSS_CSUM_DIAG_SELECTED, 1);
+	expect_snap("data-batch", "match", &snap, 0,
+		    NSS_CSUM_DIAG_V4_MATCH, 1);
+}
+
 int main(void)
 {
 	case_poll_wiring_order_and_fail_closed();
@@ -1287,6 +1369,7 @@ int main(void)
 	case_queue_mapping_scope_and_reset();
 	case_budget_positions_and_carry();
 	case_mixed_excluded_raw_rate();
+	case_poll_batch_idle_skip();
 
 	if (failures) {
 		fprintf(stderr, "NSS-CSUM-DIAG HARNESS FAILED: %d failure(s)\n",
