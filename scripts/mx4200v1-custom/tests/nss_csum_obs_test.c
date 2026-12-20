@@ -11,7 +11,21 @@ typedef unsigned long long u64;
 #ifndef __aligned
 #define __aligned(x) __attribute__((aligned(x)))
 #endif
-#define READ_ONCE(x) (x)
+/* Track READ_ONCE/WRITE_ONCE at the shared u64 boundary so the test fails
+ * unless both updates and reads use the kernel accessors. */
+static int rd_once_calls, wr_once_calls;
+static inline u64 obs_track_read(const u64 *p)
+{
+	rd_once_calls++;
+	return *(const volatile u64 *)p;
+}
+static inline void obs_track_write(u64 *p, u64 v)
+{
+	wr_once_calls++;
+	*(volatile u64 *)p = v;
+}
+#define READ_ONCE(x) obs_track_read(&(x))
+#define WRITE_ONCE(x, v) obs_track_write(&(x), (v))
 
 #include "nss_csum_obs.h"
 
@@ -53,6 +67,18 @@ static void fail(const char *name, const char *msg)
 {
 	fprintf(stderr, "FAIL [%s]: %s\n", name, msg);
 	failures++;
+}
+
+static void expect_int(const char *name, const char *what, long long got,
+		       long long want)
+{
+	char msg[192];
+
+	if (got != want) {
+		snprintf(msg, sizeof(msg), "%s got %lld want %lld",
+			 what, got, want);
+		fail(name, msg);
+	}
 }
 
 static void emit_cb(void *ctx, const char *key, u64 value)
@@ -198,16 +224,25 @@ static void case_init_reset_and_read_only(void)
 {
 	struct nss_csum_obs obs;
 	struct capture a, b;
+	int r0, w0;
 
 	memset(&obs, 0x5a, sizeof(obs));
+	r0 = rd_once_calls;
+	w0 = wr_once_calls;
 	nss_csum_obs_init(&obs);
+	expect_int("init-accessors", "reset writes", wr_once_calls - w0, 16);
+	expect_int("init-accessors", "reset reads", rd_once_calls - r0, 0);
 	expect_zero_output(&obs, "init");
 	render(&obs, &a);
 	render(&obs, &b);
 	if (a.len != b.len || memcmp(a.buf, b.buf, a.len) != 0)
 		fail("init", "reading mutated observer state");
 
+	r0 = rd_once_calls;
+	w0 = wr_once_calls;
 	nss_csum_obs_reset(&obs);
+	expect_int("reset-accessors", "writes", wr_once_calls - w0, 16);
+	expect_int("reset-accessors", "reads", rd_once_calls - r0, 0);
 	expect_zero_output(&obs, "reset-empty");
 
 	nss_csum_obs_reset(&obs);
@@ -223,6 +258,7 @@ static void case_batch_aggregate_and_reset(void)
 	struct nss_csum_obs_batch b1 = { { 0 } };
 	struct nss_csum_obs_batch b3 = { { 0 } };
 	struct nss_csum_obs_batch zero = { { 0 } };
+	int r0, w0;
 
 	memset(&obs, 0x5a, sizeof(obs));
 	nss_csum_obs_init(&obs);
@@ -249,14 +285,52 @@ static void case_batch_aggregate_and_reset(void)
 	nss_csum_obs_note(&b3, 0x0003);
 	/* q3: none=0 hdr=0 l4=0 both=1 total=1 */
 
-	nss_csum_obs_flush(&obs, 0, &b0);
-	nss_csum_obs_flush(&obs, 1, &b1);
-	nss_csum_obs_flush(&obs, 1, &zero);
-	nss_csum_obs_flush(&obs, 3, &b3);
-	nss_csum_obs_flush(&obs, -1, &b0);
-	nss_csum_obs_flush(&obs, NSS_CSUM_OBS_QUEUES, &b0);
+	{
+		int r0 = rd_once_calls, w0 = wr_once_calls;
 
+		nss_csum_obs_flush(&obs, 0, &b0);
+		expect_int("flush-accessors", "q0 writes",
+			   wr_once_calls - w0, 4);
+		expect_int("flush-accessors", "q0 reads",
+			   rd_once_calls - r0, 4);
+	}
+	{
+		int r0 = rd_once_calls, w0 = wr_once_calls;
+
+		nss_csum_obs_flush(&obs, 1, &b1);
+		expect_int("flush-accessors", "q1 writes",
+			   wr_once_calls - w0, 4);
+		expect_int("flush-accessors", "q1 reads",
+			   rd_once_calls - r0, 4);
+	}
+	{
+		int r0 = rd_once_calls, w0 = wr_once_calls;
+
+		nss_csum_obs_flush(&obs, 1, &zero);
+		expect_int("flush-zero", "writes", wr_once_calls - w0, 0);
+		expect_int("flush-zero", "reads", rd_once_calls - r0, 0);
+	}
+	{
+		int r0 = rd_once_calls, w0 = wr_once_calls;
+
+		nss_csum_obs_flush(&obs, 3, &b3);
+		expect_int("flush-one", "writes", wr_once_calls - w0, 1);
+		expect_int("flush-one", "reads", rd_once_calls - r0, 1);
+	}
+	{
+		int r0 = rd_once_calls, w0 = wr_once_calls;
+
+		nss_csum_obs_flush(&obs, -1, &b0);
+		nss_csum_obs_flush(&obs, NSS_CSUM_OBS_QUEUES, &b0);
+		expect_int("flush-invalid", "writes", wr_once_calls - w0, 0);
+		expect_int("flush-invalid", "reads", rd_once_calls - r0, 0);
+	}
+
+	r0 = rd_once_calls;
+	w0 = wr_once_calls;
 	nss_csum_obs_read(&obs, &snap);
+	expect_int("read-accessors", "reads", rd_once_calls - r0, 16);
+	expect_int("read-accessors", "writes", wr_once_calls - w0, 0);
 	if (snap.total != 16 || snap.q[0][0] != 2 || snap.q[0][1] != 2 ||
 	    snap.q[0][2] != 3 || snap.q[0][3] != 3 ||
 	    snap.q[1][0] != 2 || snap.q[1][1] != 1 ||
@@ -301,7 +375,13 @@ static void case_batch_aggregate_and_reset(void)
 	expect_val(&c, "aggregate2", "q3_both", 2);
 	expect_val(&c, "aggregate2", "flags_both", 6);
 
+	r0 = rd_once_calls;
+	w0 = wr_once_calls;
 	nss_csum_obs_reset(&obs);
+	expect_int("reset-traffic-accessors", "writes",
+		   wr_once_calls - w0, 16);
+	expect_int("reset-traffic-accessors", "reads",
+		   rd_once_calls - r0, 0);
 	expect_zero_output(&obs, "reset-after-traffic");
 	memset(&b3, 0, sizeof(b3));
 	nss_csum_obs_note(&b3, 0x0001);
@@ -324,6 +404,6 @@ int main(void)
 			failures);
 		return 1;
 	}
-	printf("NSS-CSUM-OBS UNIT OK: ABI offset/flag checks, 0/1/2/3 + unknown bits, per-queue batch aggregate, reset/init, stable schema, no identifiers\n");
+	printf("NSS-CSUM-OBS UNIT OK: ABI offset/flag checks, 0/1/2/3 + unknown bits, per-queue batch aggregate, READ_ONCE/WRITE_ONCE updates+reset, reset/init, stable schema, no identifiers\n");
 	return 0;
 }

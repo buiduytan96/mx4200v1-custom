@@ -28,6 +28,26 @@ python3 "$TESTS/nss_refill_extract.py" extract-csum \
 	"$TESTS/nss_csum_obs_harness.c" -o "$TMP/nss_csum_obs_harness"
 "$TMP/nss_csum_obs_harness"
 
+# Mutation: move the batch flush after napi_complete()/enable_irq(); the
+# harness must fail because those stubs snapshot flushed counters.
+mkdir -p "$TMP/mut"
+python3 "$TESTS/nss_csum_obs_mutation.py" "$SRC/nss_ring.c" "$TMP/mut/nss_ring.c"
+python3 "$TESTS/nss_refill_extract.py" extract-csum \
+	"$TMP/mut/nss_ring.c" "$TMP/mut/nss_csum_generated.h"
+"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+	-Wno-sign-compare -I"$TMP/mut" -I"$SRC" \
+	"$TESTS/nss_csum_obs_harness.c" -o "$TMP/mut/nss_csum_obs_harness_mut"
+set +e
+"$TMP/mut/nss_csum_obs_harness_mut" > "$TMP/mut/mutation.log" 2>&1
+mrc=$?
+set -e
+if [ "$mrc" -eq 0 ] || ! grep -q 'HARNESS FAIL' "$TMP/mut/mutation.log"; then
+	echo "NSS-CSUM-OBS MOCK FAILED: flush-after-rearm mutation not caught (rc=$mrc)" >&2
+	cat "$TMP/mut/mutation.log" >&2
+	exit 1
+fi
+echo "NSS-CSUM-OBS MUTATION OK: flush moved after napi_complete/enable_irq caught (rc=$mrc)"
+
 need() {
 	local pattern="$1" file="$2" label="$3"
 	grep -qF -- "$pattern" "$file" || {
@@ -52,6 +72,9 @@ need '#define NSS_N2H_FLAG_IPV4_IP_CHECKSUM_VALID' "$SRC/nss_csum_obs.h" "0x0001
 need '#define NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID' "$SRC/nss_csum_obs.h" "0x0002 flag"
 need 'flags & (NSS_N2H_FLAG_IPV4_IP_CHECKSUM_VALID |' "$SRC/nss_csum_obs.h" "mask low two verdict bits"
 need 'NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID);' "$SRC/nss_csum_obs.h" "mask ends before unknown bits"
+need 'READ_ONCE(obs->q[queue].count[c])' "$SRC/nss_csum_obs.h" "reader accessor on flush update"
+need 'WRITE_ONCE(obs->q[queue].count[c], val + batch->count[c]);' "$SRC/nss_csum_obs.h" "WRITE_ONCE flush update"
+need 'WRITE_ONCE(obs->q[q].count[c], 0);' "$SRC/nss_csum_obs.h" "WRITE_ONCE reset update"
 need 'struct nss_csum_obs_queue' "$SRC/nss_csum_obs.h" "aligned per-queue state"
 need '} __aligned(64);' "$SRC/nss_csum_obs.h" "cacheline alignment"
 need 'nss_csum_obs_note' "$SRC/nss_ring.c" "batch note in data recv"
@@ -103,4 +126,4 @@ next_line=$(grep -n '^next:' "$SRC/nss_ring.c" | cut -d: -f1)
 	echo "NSS-CSUM-OBS MOCK FAILED: batch flush must be outside the descriptor loop" >&2
 	exit 1
 }
-echo "NSS-CSUM-OBS MOCK OK: unit + real nss_data_recv/nss_poll_n2h harness, ABI offset/flag checks, read-only debugfs, reset lifecycle, no atomics/printk/ip_summed change, legacy diag intact"
+echo "NSS-CSUM-OBS MOCK OK: unit + real nss_data_recv/nss_poll_n2h harness, READ_ONCE/WRITE_ONCE updates+reset, flush-before-complete/enable and budget-exhausted checks, flush-after-rearm mutation, ABI offset/flag checks, read-only debugfs, reset lifecycle, no atomics/printk/ip_summed change, legacy diag intact"

@@ -46,6 +46,9 @@ static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 #ifndef READ_ONCE
 #define READ_ONCE(x) (x)
 #endif
+#ifndef WRITE_ONCE
+#define WRITE_ONCE(x, v) ((x) = (v))
+#endif
 #include "nss_diag.h"
 #include "nss_csum_obs.h"
 

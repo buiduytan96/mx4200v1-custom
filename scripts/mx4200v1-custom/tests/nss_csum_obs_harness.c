@@ -148,6 +148,10 @@ static struct net_device test_netdev[NSS_INTERFACE_MAX];
 
 static int gro_calls, snoop_calls, unmap_calls, free_calls, refill_calls;
 static int wifili_take;
+static int napi_complete_calls, enable_irq_calls;
+static struct nss_core *watched_core;
+static struct nss_csum_obs_snapshot snap_at_complete;
+static struct nss_csum_obs_snapshot snap_at_enable;
 static int failures;
 
 static void fail(const char *name, const char *msg)
@@ -289,9 +293,18 @@ static void dev_kfree_skb_any(struct sk_buff *skb)
 static inline bool napi_complete(struct napi_struct *napi)
 {
 	(void)napi;
+	napi_complete_calls++;
+	if (watched_core)
+		nss_csum_obs_read(&watched_core->csum_obs, &snap_at_complete);
 	return true;
 }
-static inline void enable_irq(int irq) { (void)irq; }
+static inline void enable_irq(int irq)
+{
+	(void)irq;
+	enable_irq_calls++;
+	if (watched_core)
+		nss_csum_obs_read(&watched_core->csum_obs, &snap_at_enable);
+}
 
 #include "nss_csum_generated.h"
 
@@ -299,6 +312,18 @@ static void reset_stubs(void)
 {
 	gro_calls = snoop_calls = unmap_calls = free_calls = refill_calls = 0;
 	wifili_take = 0;
+	napi_complete_calls = enable_irq_calls = 0;
+	watched_core = NULL;
+	memset(&snap_at_complete, 0, sizeof(snap_at_complete));
+	memset(&snap_at_enable, 0, sizeof(snap_at_enable));
+}
+
+static void watch_core(struct nss_core *core)
+{
+	watched_core = core;
+	napi_complete_calls = enable_irq_calls = 0;
+	memset(&snap_at_complete, 0, sizeof(snap_at_complete));
+	memset(&snap_at_enable, 0, sizeof(snap_at_enable));
 }
 
 static void init_core(struct nss_core *core)
@@ -532,8 +557,25 @@ static void case_poll_batch_non_data_unknown(void)
 	test_skb[0][8].ip_summed = CHECKSUM_NONE;
 	test_skb[0][9].ip_summed = CHECKSUM_COMPLETE;
 	publish_count(&core, 1, 12);
+	watch_core(&core);
 	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
 	expect_int("batch-poll", "poll return", rc, 12);
+	expect_int("batch-poll", "napi_complete calls", napi_complete_calls, 1);
+	expect_int("batch-poll", "enable_irq calls", enable_irq_calls, 1);
+	expect_int("order-complete", "total flushed before complete",
+		   snap_at_complete.total, 8);
+	expect_int("order-complete", "none flushed before complete",
+		   snap_at_complete.q[0][0], 2);
+	expect_int("order-complete", "hdr flushed before complete",
+		   snap_at_complete.q[0][1], 2);
+	expect_int("order-complete", "l4 flushed before complete",
+		   snap_at_complete.q[0][2], 2);
+	expect_int("order-complete", "both flushed before complete",
+		   snap_at_complete.q[0][3], 2);
+	expect_int("order-enable", "total flushed before enable",
+		   snap_at_enable.total, 8);
+	expect_int("order-enable", "both flushed before enable",
+		   snap_at_enable.q[0][3], 2);
 	expect_int("batch-poll", "gro calls", gro_calls, 8);
 	expect_int("batch-poll", "free calls", free_calls, 4);
 	expect_int("batch-poll", "unmap calls", unmap_calls, 12);
@@ -578,17 +620,27 @@ static void case_poll_budget_and_wifili(void)
 	for (c = 0; c < 4; c++)
 		put_desc(&core, 2, c, flags[c], NSS_N2H_BUFFER_PACKET);
 	publish_count(&core, 2, 4);
+	watch_core(&core);
 	rc = poll_data(&core, 1, 2, NSS_CAUSE_DATA_QUEUE_1);
 	expect_int("budget", "first poll return", rc, 2);
 	expect_int("budget", "first gro", gro_calls, 2);
+	expect_int("budget", "exhausted no complete", napi_complete_calls, 0);
+	expect_int("budget", "exhausted no enable", enable_irq_calls, 0);
 	read_obs(&core, &snap);
 	expect_int("budget", "first none", snap.q[1][0], 1);
 	expect_int("budget", "first hdr", snap.q[1][1], 1);
 	expect_int("budget", "first l4", snap.q[1][2], 0);
 	expect_int("budget", "first both", snap.q[1][3], 0);
+	watch_core(&core);
 	rc = poll_data(&core, 1, 64, NSS_CAUSE_DATA_QUEUE_1);
 	expect_int("budget", "second poll return", rc, 2);
 	expect_int("budget", "total gro", gro_calls, 4);
+	expect_int("budget", "second complete calls", napi_complete_calls, 1);
+	expect_int("budget", "second enable calls", enable_irq_calls, 1);
+	expect_int("budget", "flushed before complete", snap_at_complete.total, 4);
+	expect_int("budget", "flushed before enable", snap_at_enable.total, 4);
+	expect_int("budget", "l4 before complete", snap_at_complete.q[1][2], 1);
+	expect_int("budget", "both before enable", snap_at_enable.q[1][3], 1);
 	read_obs(&core, &snap);
 	expect_int("budget", "second total", snap.total, 4);
 	expect_int("budget", "second l4", snap.q[1][2], 1);
@@ -631,6 +683,6 @@ int main(void)
 			failures);
 		return 1;
 	}
-	printf("NSS-CSUM-OBS HARNESS OK: real nss_data_recv/nss_poll_n2h, flags 0/1/2/3 + unknown, non-data/empty queue excluded, wifili no-GRO excluded, all 4 queues wired, budget batches, ip_summed preserved, reset\n");
+	printf("NSS-CSUM-OBS HARNESS OK: real nss_data_recv/nss_poll_n2h, flags 0/1/2/3 + unknown, non-data/empty queue excluded, wifili no-GRO excluded, all 4 queues wired, budget batches, flush seen before napi_complete and enable_irq, exhausted budget flushed without rearm, ip_summed preserved, reset\n");
 	return 0;
 }
