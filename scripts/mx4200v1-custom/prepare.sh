@@ -46,6 +46,17 @@ bash "$VERIFY" "$SEED" .config
 # Copy only the overlay files; keep anything else already present in files/.
 mkdir -p files
 cp -a "$OVERLAY/." files/
+# An incremental tree may still hold the exact legacy hook file written by an
+# older prepare after the overlay stopped shipping rc.local. Remove only that
+# byte-identical debug file; a customized rc.local is never touched.
+LEGACY_RCLOCAL='# MX4DBG debug hook (debug branch only; remove this file to restore stock rc.local).
+# Keep the stock rc.local behavior: run once at the end of init, never fail boot.
+[ -x /usr/sbin/mx4dbg-snapshot ] && /usr/sbin/mx4dbg-snapshot boot >/dev/null 2>&1 || true
+exit 0'
+if [[ -f files/etc/rc.local ]] &&
+   cmp -s files/etc/rc.local <(printf '%s\n' "$LEGACY_RCLOCAL"); then
+	rm -f files/etc/rc.local
+fi
 chmod 0755 files/etc/uci-defaults/99-mx4200v1-custom
 if [[ -f files/usr/sbin/mx4dbg-snapshot ]]; then
 	chmod 0755 files/usr/sbin/mx4dbg-snapshot
