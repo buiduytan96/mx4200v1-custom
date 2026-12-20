@@ -44,6 +44,7 @@ required=(
 	'CONFIG_PACKAGE_pbr=y'
 	'CONFIG_PACKAGE_luci-app-pbr=y'
 	'CONFIG_PACKAGE_ip-full=y'
+	'CONFIG_PACKAGE_devlink=y'
 	'CONFIG_PACKAGE_luci-ssl-openssl=y'
 	'CONFIG_PACKAGE_luci=y'
 	'CONFIG_PACKAGE_zram-swap=m'

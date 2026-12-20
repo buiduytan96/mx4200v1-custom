@@ -66,7 +66,11 @@ reset_state() {
 	set_state sqm.eth1.enabled 0
 	set_state sqm.eth1.qdisc cake
 	set_state sqm.eth1.interface eth1
+	set_state sqm.eth1.download 85000
+	set_state sqm.eth1.upload 10000
 	set_state network.wan.device wan.7
+	set_state firewall.@defaults[0].flow_offloading 1
+	set_state firewall.@defaults[0].flow_offloading_hw 1
 }
 set_state() { printf '%s' "$2" > "$tmp/state/state/$1"; }
 expect_val() {
@@ -93,6 +97,10 @@ expect_val sqm.eth1.script ppe_cake.qos
 expect_val sqm.eth1.qdisc cake
 expect_val sqm.eth1.enabled 0
 expect_val sqm.eth1.interface wan
+expect_val sqm.eth1.download 0
+expect_val sqm.eth1.upload 0
+expect_val firewall.@defaults[0].flow_offloading 1
+expect_val firewall.@defaults[0].flow_offloading_hw 1
 expect_val system.@system[0].mx4200v1_custom_defaults 1
 
 # 2. A failed marker commit must fail the script and leave marker uncommitted.
@@ -114,6 +122,73 @@ expect_val sqm.eth1.enabled 1
 expect_val sqm.eth1.script piece_of_cake.qos
 expect_val sqm.eth1.interface eth0
 expect_val system.@system[0].mx4200v1_custom_defaults 1
+
+# 3b. Legacy ifname fallback resolves the physical WAN port.
+reset_state
+rm -f "$tmp/state/state/network.wan.device"
+set_state network.wan.ifname wan
+sh "$OVERLAY"
+expect_val sqm.eth1.interface wan
+expect_val sqm.eth1.script ppe_cake.qos
+expect_val sqm.eth1.download 0
+expect_val sqm.eth1.upload 0
+
+# 3c. No WAN configured yet: overlay must still succeed and mark defaults,
+#     keeping the stock interface until the user sets the real WAN port.
+reset_state
+rm -f "$tmp/state/state/network.wan.device"
+sh "$OVERLAY"
+expect_val sqm.eth1.script ppe_cake.qos
+expect_val sqm.eth1.download 0
+expect_val sqm.eth1.upload 0
+expect_val sqm.eth1.interface eth1
+expect_val system.@system[0].mx4200v1_custom_defaults 1
+
+# 3d. User changed only the interface of a disabled stock queue: every field
+#     including the user's interface choice must stay untouched.
+reset_state
+set_state sqm.eth1.interface eth0
+sh "$OVERLAY"
+expect_val sqm.eth1.script piece_of_cake.qos
+expect_val sqm.eth1.qdisc cake
+expect_val sqm.eth1.enabled 0
+expect_val sqm.eth1.interface eth0
+expect_val sqm.eth1.download 85000
+expect_val sqm.eth1.upload 10000
+expect_val system.@system[0].mx4200v1_custom_defaults 1
+
+# 3e. User entered measured rates while disabled: keep both rates, still
+#     switch the rest of the untouched stock queue to ppe_cake on wan.
+reset_state
+set_state sqm.eth1.download 40000
+set_state sqm.eth1.upload 12000
+sh "$OVERLAY"
+expect_val sqm.eth1.script ppe_cake.qos
+expect_val sqm.eth1.interface wan
+expect_val sqm.eth1.download 40000
+expect_val sqm.eth1.upload 12000
+
+# 3f. Only one of the two feed example rates changed: preserve both values.
+reset_state
+set_state sqm.eth1.download 55000
+sh "$OVERLAY"
+expect_val sqm.eth1.script ppe_cake.qos
+expect_val sqm.eth1.download 55000
+expect_val sqm.eth1.upload 10000
+
+# 3g. Retry after a failed marker commit finishes on the next boot.
+reset_state
+FAKE_UCI_FAIL_COMMIT=system sh "$OVERLAY" >/dev/null 2>&1 && {
+	echo "OFFLINE FAILED: marker commit failure was ignored" >&2
+	exit 1
+} || true
+expect_missing system.@system[0].mx4200v1_custom_defaults
+rm -rf "$tmp/state/pending"; mkdir -p "$tmp/state/pending"
+sh "$OVERLAY"
+expect_val system.@system[0].mx4200v1_custom_defaults 1
+expect_val sqm.eth1.script ppe_cake.qos
+expect_val sqm.eth1.download 0
+expect_val sqm.eth1.upload 0
 
 # 4. UCI parser must ignore commented listeners and parse active list entries.
 python3 - "$ROOT/scripts/mx4200v1-custom/verify-rootfs.py" "$tmp" <<'PY'
@@ -140,4 +215,4 @@ assert sec["lists"].get("listen_https") == ["0.0.0.0:443", "[::]:443"], sec
 print("UCI comment/list parser OK")
 PY
 
-echo "OFFLINE DEFAULTS OK: eth1 overlay, failed commit handling, user queue preserved, HTTPS comment ignored"
+echo "OFFLINE DEFAULTS OK: eth1 overlay, fake rates cleared, user queue/rates preserved, missing/legacy/VLAN WAN, failed commit retry, HTTPS comment ignored"

@@ -28,8 +28,13 @@ mx4dbg UCI_HTTPS redirect_https=1 || true
 # SQM stays disabled. Point the untouched stock queue (named eth1 by the
 # sqm-scripts feed) at ppe_cake.qos so that enabling it later runs CAKE on
 # PPE-offloaded flows too. A queue the user already changed is left alone.
+# The queue's own fields decide whether it is still stock: the feed's example
+# rates are cleared to 0 so enabling SQM without measured rates cannot shape at
+# a made-up bandwidth; rates a user already entered are kept.
 if [ "$(uci -q get sqm.eth1.script)" = piece_of_cake.qos ] &&
-   [ "$(uci -q get sqm.eth1.enabled)" = 0 ]; then
+   [ "$(uci -q get sqm.eth1.qdisc)" = cake ] &&
+   [ "$(uci -q get sqm.eth1.enabled)" = 0 ] &&
+   [ "$(uci -q get sqm.eth1.interface)" = eth1 ]; then
 	uci -q set sqm.eth1.script='ppe_cake.qos' || {
 		mx4dbg UCI_FAIL stage=sqm_set || true
 		exit 1
@@ -42,9 +47,26 @@ if [ "$(uci -q get sqm.eth1.script)" = piece_of_cake.qos ] &&
 		mx4dbg UCI_FAIL stage=sqm_set || true
 		exit 1
 	}
+	# ppe_cake.qos is configured on the physical WAN switch port, not on a
+	# VLAN or PPPoE device above it; without a WAN yet the overlay still
+	# succeeds and leaves the interface for the user to set after WAN setup.
 	wan_dev=$(uci -q get network.wan.device)
+	[ -n "$wan_dev" ] || wan_dev=$(uci -q get network.wan.ifname)
 	if [ -n "$wan_dev" ]; then
-		uci -q set sqm.eth1.interface="${wan_dev%%.*}" || {
+		wan_if="${wan_dev%%.*}"
+		wan_if="${wan_if#pppoe-}"
+		uci -q set sqm.eth1.interface="$wan_if" || {
+			mx4dbg UCI_FAIL stage=sqm_set || true
+			exit 1
+		}
+	fi
+	if [ "$(uci -q get sqm.eth1.download)" = 85000 ] &&
+	   [ "$(uci -q get sqm.eth1.upload)" = 10000 ]; then
+		uci -q set sqm.eth1.download='0' || {
+			mx4dbg UCI_FAIL stage=sqm_set || true
+			exit 1
+		}
+		uci -q set sqm.eth1.upload='0' || {
 			mx4dbg UCI_FAIL stage=sqm_set || true
 			exit 1
 		}
