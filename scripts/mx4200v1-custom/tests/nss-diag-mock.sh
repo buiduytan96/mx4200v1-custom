@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Offline tests for NSS SOS/refill diagnostic counters:
 # 1) shared header unit test (schema v2, helper logic)
-# 2) harness compiling the real nss_refill(), nss_poll_sos() and the real
-#    nss_poll_n2h() refill call extracted from nss_ring.c with safe stubs
-# 3) mutation swap: swap SOS/N2H caller sources and require the harness to fail
+# 2) barrier ordering test + per-barrier mutation on the real nss_diag.h
+# 3) harness compiling the real nss_refill(), nss_poll_sos(), nss_poll_n2h()
+#    call, nss_isr() and nss_rings_start() reset/IRQ wiring from nss_ring.c
+# 4) mutation swap: swap SOS/N2H caller sources and require the harness to fail
 set -euo pipefail
 ROOT=$(cd "$(dirname -- "$0")/../../.." && pwd)
 SRC="$ROOT/package/kernel/nss-wifi-drv/src"
@@ -17,6 +18,30 @@ command -v "$CC_BIN" >/dev/null 2>&1 || { echo "NSS-DIAG MOCK FAILED: C compiler
 "$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -pthread \
 	-I"$SRC" "$TESTS/nss_diag_test.c" -o "$TMP/nss_diag_test"
 "$TMP/nss_diag_test"
+
+"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror \
+	-I"$SRC" "$TESTS/nss_diag_barrier_test.c" -o "$TMP/nss_diag_barrier_test"
+"$TMP/nss_diag_barrier_test"
+
+# Barrier mutation: remove each smp_wmb/smp_rmb call one at a time; the
+# event-order barrier test against the real header must fail every time.
+mkdir -p "$TMP/barrier-mut"
+python3 "$TESTS/nss_diag_barrier_mutation.py" "$SRC/nss_diag.h" "$TMP/barrier-mut" > "$TMP/barrier-mut/list.txt"
+while read -r idx token offset; do
+	dir="$TMP/barrier-mut/mut$idx"
+	"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -I"$dir" \
+		"$TESTS/nss_diag_barrier_test.c" -o "$dir/test"
+	set +e
+	"$dir/test" > "$dir/log" 2>&1
+	mrc=$?
+	set -e
+	if [ "$mrc" -eq 0 ]; then
+		echo "NSS-DIAG MOCK FAILED: barrier mutation $idx ($token at $offset) not caught" >&2
+		cat "$dir/log" >&2
+		exit 1
+	fi
+	echo "NSS-DIAG BARRIER MUTATION OK: removed $token at $offset caught (rc=$mrc)"
+done < "$TMP/barrier-mut/list.txt"
 
 build_harness() {
 	local src="$1" out="$2"
@@ -57,7 +82,13 @@ need() {
 need '#include "nss_diag.h"' "$SRC/nss_drv.h" "diag header include"
 need '#define NSS_RING_ENTRIES	128' "$SRC/nss_drv.h" "actual ring entries 128"
 need '#define NSS_RING_USABLE_ENTRIES	(NSS_RING_ENTRIES - 1)' "$SRC/nss_drv.h" "usable ring capacity"
-need 'struct nss_diag diag __aligned(64);' "$SRC/nss_drv.h" "aligned per-core diag state"
+need '} __aligned(64);' "$SRC/nss_diag.h" "cacheline-padded diag type"
+need 'struct nss_diag diag;' "$SRC/nss_drv.h" "per-core diag state"
+need '#include <asm/barrier.h>' "$SRC/nss_drv.h" "kernel barrier include"
+need 'nss_diag_init' "$SRC/nss_diag.h" "explicit diag initialization"
+need 'nss_diag_init(&core->diag);' "$SRC/nss_core.c" "probe calls diag init"
+need 'smp_wmb();' "$SRC/nss_diag.h" "writer barriers"
+need 'smp_rmb();' "$SRC/nss_diag.h" "reader barriers"
 need 'nss_diag_refill_target' "$SRC/nss_diag.h" "target min(budget, ring usable)"
 need 'snapshot_valid' "$SRC/nss_diag.h" "snapshot reset/validity guard"
 need 'nss_diag_note_irq_sos' "$SRC/nss_ring.c" "SOS IRQ counter"
@@ -65,6 +96,30 @@ need 'nss_diag_sos_poll_done' "$SRC/nss_ring.c" "SOS poll counter"
 need 'nss_diag_refill_done' "$SRC/nss_ring.c" "refill outcome counter"
 need 'NSS_RING_USABLE_ENTRIES' "$SRC/nss_ring.c" "refill target capacity argument"
 need 'nss_diag_reset' "$SRC/nss_ring.c" "ring-start counter reset"
+# Single reset writer across the driver, only in nss_ring.c; one explicit
+# init in nss_core.c, before the diag debugfs file is created.
+[ "$(grep -Rl 'nss_diag_reset(' "$SRC"/*.c | wc -l)" -eq 1 ] &&
+[ "$(grep -Rl 'nss_diag_reset(' "$SRC"/*.c)" = "$SRC/nss_ring.c" ] &&
+[ "$(grep -c 'nss_diag_reset(' "$SRC/nss_ring.c")" -eq 1 ] || {
+	echo "NSS-DIAG MOCK FAILED: expected one nss_diag_reset call, only in nss_ring.c" >&2
+	exit 1
+}
+[ "$(grep -Rl 'nss_diag_init(' "$SRC"/*.c | wc -l)" -eq 1 ] &&
+[ "$(grep -c 'nss_diag_init(&core->diag);' "$SRC/nss_core.c")" -eq 1 ] || {
+	echo "NSS-DIAG MOCK FAILED: expected one nss_diag_init call in nss_core.c" >&2
+	exit 1
+}
+init_line=$(grep -n 'nss_diag_init(&core->diag);' "$SRC/nss_core.c" | cut -d: -f1)
+diag_line=$(grep -n 'diag_file = debugfs_create_file("diag", 0400' "$SRC/nss_core.c" | cut -d: -f1)
+[ "$init_line" -lt "$diag_line" ] || {
+	echo "NSS-DIAG MOCK FAILED: diag init must precede debugfs diag file creation" >&2
+	exit 1
+}
+# No memory barriers added to IRQ/refill/poll hot paths.
+! grep -qE 'smp_(wmb|rmb)\(' "$SRC/nss_ring.c" "$SRC/nss_core.c" || {
+	echo "NSS-DIAG MOCK FAILED: barrier added to nss_ring.c/nss_core.c hot path" >&2
+	exit 1
+}
 need 'NSS_REFILL_SRC_SOS' "$SRC/nss_ring.c" "SOS refill source"
 need 'NSS_REFILL_SRC_N2H' "$SRC/nss_ring.c" "N2H refill source"
 for r in CAP RING_FULL ALLOC_FAIL MAP_FAIL LENT_FAIL OTHER BUDGET; do
@@ -81,4 +136,4 @@ need 'nss_diag_emit' "$SRC/nss_core.c" "diag emitter"
 	echo "NSS-DIAG MOCK FAILED: printk on counter hot path" >&2
 	exit 1
 }
-echo "NSS-DIAG MOCK OK: real nss_refill harness (ring128/usable127, wrap, cap, zero, partial fail, full127/budget, sources, swap mutation), schema v2, debugfs success check"
+echo "NSS-DIAG MOCK OK: real nss_refill/nss_isr/nss_rings_start harness (ring128/usable127, wrap, cap, zero, partial fail, full127/budget, sources, swap mutation, reset-before-IRQ), barrier order+mutation, single reset writer/init lifecycle, schema v2, debugfs success check"

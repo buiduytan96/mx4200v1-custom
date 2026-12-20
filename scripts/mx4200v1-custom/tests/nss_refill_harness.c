@@ -33,6 +33,11 @@ static inline void atomic64_add(long long i, atomic64_t *v)
 {
 	__atomic_fetch_add(&v->counter, i, __ATOMIC_RELAXED);
 }
+#ifndef __aligned
+#define __aligned(x) __attribute__((aligned(x)))
+#endif
+#define smp_wmb() do { } while (0)
+#define smp_rmb() do { } while (0)
 typedef struct { int v; } atomic_t;
 static inline int atomic_read(const atomic_t *a) { return a->v; }
 static inline void atomic_add(int i, atomic_t *a) { a->v += i; }
@@ -53,6 +58,25 @@ static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 #define NSS_H2N_INTR_EMPTY_BUF 0
 #define GFP_ATOMIC 0
 #define DMA_FROM_DEVICE 0
+
+#define NSS_CAUSE_EMPTY_BUFFER_SOS 0
+#define NSS_CAUSE_EMPTY_BUFFER_QUEUE 1
+#define NSS_CAUSE_TX_UNBLOCKED 2
+#define NSS_CAUSE_DATA_QUEUE_0 3
+#define NSS_CAUSE_DATA_QUEUE_1 4
+#define NSS_CAUSE_DATA_QUEUE_2 5
+#define NSS_CAUSE_DATA_QUEUE_3 6
+#define NSS_CAUSE_COREDUMP_COMPLETE 7
+#define NSS_CAUSE_PAGED_EMPTY_BUFFER_SOS 8
+#define NSS_CAUSE_PROFILE_DMA 9
+#define NSS_CAUSE_MAX 10
+#define NSS_NAPI_WEIGHT 64
+#define IRQ_HANDLED 1
+#define IRQF_NO_AUTOEN 0UL
+#define NUMA_NO_NODE (-1)
+typedef int irqreturn_t;
+struct platform_device { int dummy; };
+#define to_platform_device(x) ((struct platform_device *)(x))
 
 struct h2n_descriptor {
 	u32 interface_num;
@@ -94,6 +118,8 @@ struct nss_irq_ctx {
 	struct nss_core *core;
 	struct napi_struct napi;
 	int irq;
+	int cause;
+	bool napi_added;
 };
 struct nss_core {
 	struct nss_diag diag;
@@ -102,7 +128,97 @@ struct nss_core {
 	u32 pool_size;
 	atomic_t buffers_queued;
 	void *dev;
+	struct nss_irq_ctx irq[NSS_CAUSE_MAX];
+	void *ndev;
+	u32 id;
 };
+
+static int disable_irq_calls, napi_schedule_calls, request_irq_calls;
+static int first_request_seq = -1, first_request_posted = -1;
+static int netdev_dummy;
+static int nss_poll_sos(struct napi_struct *napi, int budget);
+typedef int (*nss_poll_t)(struct napi_struct *napi, int budget);
+static inline void disable_irq_nosync(int irq)
+{
+	(void)irq;
+	disable_irq_calls++;
+}
+static inline void napi_schedule(struct napi_struct *n)
+{
+	(void)n;
+	napi_schedule_calls++;
+}
+static inline const char *dev_name(const void *dev)
+{
+	(void)dev;
+	return "nss";
+}
+static inline void *alloc_netdev_dummy(int n)
+{
+	(void)n;
+	return &netdev_dummy;
+}
+static inline int nss_pool_ceiling(void) { return 8; }
+static inline int nss_lent_init(struct nss_core *core, u32 n)
+{
+	(void)core;
+	(void)n;
+	return 0;
+}
+static nss_poll_t nss_poll_fn(int cause)
+{
+	if (cause == 0 || cause == 1 || (cause >= 3 && cause <= 7))
+		return nss_poll_sos;
+	return NULL;
+}
+static inline void nss_rings_stop(struct nss_core *core) { (void)core; }
+static inline int platform_get_irq(struct platform_device *pdev, unsigned int i)
+{
+	(void)pdev;
+	return 100 + (int)i;
+}
+static inline int request_irq(unsigned int irq,
+			      irqreturn_t (*handler)(int, void *),
+			      unsigned long flags, const char *name, void *data)
+{
+	struct nss_irq_ctx *ctx = data;
+
+	(void)irq;
+	(void)handler;
+	(void)flags;
+	(void)name;
+	if (!request_irq_calls) {
+		first_request_seq = (int)atomic64_read(&ctx->core->diag.snapshot_seq);
+		first_request_posted = (int)atomic64_read(
+			&ctx->core->diag.refill_posted[NSS_REFILL_SRC_SOS]);
+	}
+	request_irq_calls++;
+	return 0;
+}
+static inline unsigned int cpumask_local_spread(unsigned int i, int node)
+{
+	(void)i;
+	(void)node;
+	return 0;
+}
+#define cpumask_of(cpu) ((const void *)(long)(cpu))
+static inline void irq_set_affinity_and_hint(int irq, const void *mask)
+{
+	(void)irq;
+	(void)mask;
+}
+static inline void netif_napi_add_weight(void *dev, struct napi_struct *napi,
+					 nss_poll_t poll, int weight)
+{
+	(void)dev;
+	(void)napi;
+	(void)poll;
+	(void)weight;
+}
+static inline void napi_enable(struct napi_struct *n) { (void)n; }
+#define ENOMEM 12
+#define pr_info(...) do { } while (0)
+
 
 struct harness_guard { int unused; };
 static inline struct harness_guard guard_spinlock_bh(void *lock)
@@ -132,6 +248,8 @@ static void reset_stubs(void)
 {
 	alloc_calls = map_calls = lent_calls = unmap_calls = free_calls = 0;
 	doorbell_calls = printk_calls = skb_used = 0;
+	disable_irq_calls = napi_schedule_calls = request_irq_calls = 0;
+	first_request_seq = first_request_posted = -1;
 	fail_alloc_at = fail_map_at = fail_lent_at = -1;
 	next_dma = 0x1000;
 }
@@ -284,6 +402,7 @@ static void init_core(struct nss_core *core)
 	core->h2n[0].desc = test_desc;
 	core->if_map = &test_map;
 	core->pool_size = 1000;
+	nss_diag_init(&core->diag);
 	nss_diag_reset(&core->diag);
 	reset_stubs();
 }
@@ -634,6 +753,57 @@ static void case_sos_poll_and_source_separation(void)
 	expect_val(&c, "n2h-only", "irq_sos", 0);
 }
 
+static void case_isr_and_reset_wiring(void)
+{
+	struct nss_core core;
+	struct nss_irq_ctx ctx;
+	struct capture c;
+	irqreturn_t ret;
+	int rc;
+
+	/* Reset must run at nss_rings_start before the first request_irq. */
+	init_core(&core);
+	rc = nss_refill(&core, 3, NSS_REFILL_SRC_SOS);
+	expect_int("reset-wiring", "prefill return", rc, 3);
+	nss_diag_sos_poll_done(&core.diag, 3);
+	reset_stubs();
+	rc = nss_rings_start(&core);
+	expect_int("reset-wiring", "nss_rings_start rc", rc, 0);
+	expect_int("reset-wiring", "request_irq calls", request_irq_calls, 7);
+	expect_int("reset-wiring", "first request seq",
+		   first_request_seq, 4);
+	expect_int("reset-wiring", "first request posted",
+		   first_request_posted, 0);
+	render(&core, &c);
+	expect_val(&c, "reset-wiring", "snapshot_valid", 1);
+	expect_val(&c, "reset-wiring", "snapshot_seq", 4);
+	expect_val(&c, "reset-wiring", "refill_calls_sos", 0);
+	expect_val(&c, "reset-wiring", "refill_posted_sos", 0);
+	expect_val(&c, "reset-wiring", "sos_polls", 0);
+
+	/* Actual nss_isr: only SOS cause increments irq_sos. */
+	init_core(&core);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.core = &core;
+	ctx.cause = NSS_CAUSE_EMPTY_BUFFER_SOS;
+	ret = nss_isr(67, &ctx);
+	expect_int("isr-sos", "isr return", ret, IRQ_HANDLED);
+	expect_int("isr-sos", "disable calls", disable_irq_calls, 1);
+	expect_int("isr-sos", "napi schedule calls", napi_schedule_calls, 1);
+	render(&core, &c);
+	expect_val(&c, "isr-sos", "irq_sos", 1);
+	expect_val(&c, "isr-sos", "sos_polls", 0);
+
+	init_core(&core);
+	ctx.cause = NSS_CAUSE_DATA_QUEUE_0;
+	ret = nss_isr(69, &ctx);
+	expect_int("isr-data", "isr return", ret, IRQ_HANDLED);
+	expect_int("isr-data", "disable calls", disable_irq_calls, 1);
+	expect_int("isr-data", "napi schedule calls", napi_schedule_calls, 1);
+	render(&core, &c);
+	expect_val(&c, "isr-data", "irq_sos", 0);
+}
+
 static void case_reset_snapshot(void)
 {
 	struct nss_core core;
@@ -674,6 +844,7 @@ int main(void)
 	case_cap_and_ring_zero();
 	case_partial_and_zero_failures();
 	case_sos_poll_and_source_separation();
+	case_isr_and_reset_wiring();
 	case_reset_snapshot();
 
 	if (failures) {
@@ -681,6 +852,6 @@ int main(void)
 			"NSS-REFILL HARNESS FAILED: %d failure(s)\n", failures);
 		return 1;
 	}
-	printf("NSS-REFILL HARNESS OK: real nss_refill/nss_poll_sos/nss_poll_n2h call with stubs; ring=128 usable=127; wrap/occupied/cap/zero/partial fails/full 127/budget small/zero/source separation/reset\n");
+	printf("NSS-REFILL HARNESS OK: real nss_refill/nss_poll_sos/nss_poll_n2h call, nss_isr cause wiring, nss_rings_start reset-before-request_irq with stubs; ring=128 usable=127; wrap/occupied/cap/zero/partial fails/full 127/budget small/zero/source separation/reset\n");
 	return 0;
 }

@@ -69,9 +69,12 @@ def call_text(src, func_needle):
 def extract(src, out):
     refill = function_text(src, "static int nss_refill(")
     poll_sos = function_text(src, "static int nss_poll_sos(")
+    isr = function_text(src, "static irqreturn_t nss_isr(")
+    rings_start = function_text(src, "int nss_rings_start(")
     call_n2h = call_text(src, "static int nss_poll_n2h(")
     text = "/* generated from actual nss_ring.c; do not edit */\n"
     text += refill + "\n\n" + poll_sos + "\n\n"
+    text += isr + "\n\n" + rings_start + "\n\n"
     text += "static void harness_call_n2h(struct nss_core *core)\n{\n\t" + call_n2h + "\n}\n"
     with open(out, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)

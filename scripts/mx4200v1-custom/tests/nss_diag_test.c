@@ -26,7 +26,18 @@ static inline void atomic64_add(long long i, atomic64_t *v)
 	__atomic_fetch_add(&v->counter, i, __ATOMIC_RELAXED);
 }
 
+#ifndef __aligned
+#define __aligned(x) __attribute__((aligned(x)))
+#endif
+#define smp_wmb() do { } while (0)
+#define smp_rmb() do { } while (0)
+
 #include "nss_diag.h"
+
+_Static_assert(sizeof(struct nss_diag) % 64 == 0,
+	       "struct nss_diag must pad to a full cacheline");
+_Static_assert(_Alignof(struct nss_diag) >= 64,
+	       "struct nss_diag must be aligned to 64 bytes");
 
 #define CAP 16384
 #define RING_CAP 127
@@ -149,6 +160,12 @@ static void expect_zero_all(const struct capture *c, const char *name)
 	for (i = 3; i < NKEYS; i++)
 		expect_val(c, name, expected_keys[i], 0);
 }
+static void fresh(struct nss_diag *d)
+{
+	nss_diag_init(d);
+	nss_diag_reset(d);
+}
+
 static void call(struct nss_diag *d, enum nss_refill_src src,
 		 int budget, int filled, enum nss_refill_stop stop)
 {
@@ -175,6 +192,16 @@ static void case_reset_read_schema(void)
 	struct nss_diag d;
 	struct capture a, b;
 
+	memset(&d, 0x5a, sizeof(d));
+	nss_diag_init(&d);
+	render(&d, &a);
+	check_schema(&a, "init");
+	expect_zero_all(&a, "init");
+	expect_val(&a, "init", "snapshot_seq", 0);
+	render(&d, &b);
+	if (a.len != b.len || memcmp(a.buf, b.buf, a.len) != 0)
+		fail("init", "reading changed output");
+
 	nss_diag_reset(&d);
 	render(&d, &a);
 	check_schema(&a, "reset");
@@ -199,7 +226,7 @@ static void case_full_budget_and_ring(void)
 	struct nss_diag d;
 	struct capture c;
 
-	nss_diag_reset(&d);
+	fresh(&d);
 	call(&d, NSS_REFILL_SRC_SOS, 3, 3, NSS_REFILL_STOP_BUDGET);
 	nss_diag_sos_poll_done(&d, 3);
 	render(&d, &c);
@@ -216,7 +243,7 @@ static void case_full_budget_and_ring(void)
 	expect_val(&c, "full-budget", "sos_polls", 1);
 	expect_val(&c, "full-budget", "sos_polls_zero", 0);
 
-	nss_diag_reset(&d);
+	fresh(&d);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 127, NSS_REFILL_STOP_RING_FULL);
 	nss_diag_sos_poll_done(&d, 127);
 	render(&d, &c);
@@ -227,7 +254,7 @@ static void case_full_budget_and_ring(void)
 	expect_val(&c, "full-ring", "refill_partial_sos", 0);
 	expect_val(&c, "full-ring", "refill_zero_sos", 0);
 
-	nss_diag_reset(&d);
+	fresh(&d);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 127, NSS_REFILL_STOP_CAP);
 	render(&d, &c);
 	expect_val(&c, "full-other", "refill_full_sos", 1);
@@ -240,7 +267,7 @@ static void case_partial_reasons(void)
 	struct nss_diag d;
 	struct capture c;
 
-	nss_diag_reset(&d);
+	fresh(&d);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 12, NSS_REFILL_STOP_RING_FULL);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 5, NSS_REFILL_STOP_CAP);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 3, NSS_REFILL_STOP_ALLOC_FAIL);
@@ -271,12 +298,17 @@ static void case_zero_reasons_sos(void)
 	struct nss_diag d;
 	struct capture c;
 
-	nss_diag_reset(&d);
+	fresh(&d);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_CAP);
+	nss_diag_sos_poll_done(&d, 0);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_RING_FULL);
+	nss_diag_sos_poll_done(&d, 0);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_ALLOC_FAIL);
+	nss_diag_sos_poll_done(&d, 0);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_MAP_FAIL);
+	nss_diag_sos_poll_done(&d, 0);
 	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_LENT_FAIL);
+	nss_diag_sos_poll_done(&d, 0);
 	call(&d, NSS_REFILL_SRC_SOS, 0, 0, NSS_REFILL_STOP_OTHER);
 	nss_diag_sos_poll_done(&d, 0);
 	render(&d, &c);
@@ -295,7 +327,8 @@ static void case_zero_reasons_sos(void)
 	expect_val(&c, "zero", "refill_fail_alloc_sos", 1);
 	expect_val(&c, "zero", "refill_fail_map_sos", 1);
 	expect_val(&c, "zero", "refill_fail_lent_sos", 1);
-	expect_val(&c, "zero", "sos_polls", 1);
+	expect_val(&c, "zero", "sos_polls", 6);
+	expect_val(&c, "zero", "sos_polls_zero", 6);
 }
 
 static void case_sources(void)
@@ -303,7 +336,7 @@ static void case_sources(void)
 	struct nss_diag d;
 	struct capture c;
 
-	nss_diag_reset(&d);
+	fresh(&d);
 	call(&d, NSS_REFILL_SRC_N2H, 128, 127, NSS_REFILL_STOP_RING_FULL);
 	call(&d, NSS_REFILL_SRC_N2H, 128, 50, NSS_REFILL_STOP_ALLOC_FAIL);
 	call(&d, NSS_REFILL_SRC_N2H, 128, 0, NSS_REFILL_STOP_CAP);
@@ -338,7 +371,7 @@ static void case_large_and_concurrency(void)
 	u64 calls = 4ULL * arg.iters;
 	u64 want = 3ULL * (u64)INT_MAX;
 
-	nss_diag_reset(&d);
+	fresh(&d);
 	for (int i = 0; i < 3; i++)
 		nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, INT_MAX,
 				     INT_MAX, NSS_REFILL_STOP_BUDGET,
@@ -353,7 +386,7 @@ static void case_large_and_concurrency(void)
 	if (want <= 0xffffffffULL)
 		fail("large", "test value is not beyond 32 bits");
 
-	nss_diag_reset(&d);
+	fresh(&d);
 	for (int i = 0; i < 4; i++)
 		if (pthread_create(&th[i], NULL, worker, &arg) != 0) {
 			fail("concurrency", "pthread_create failed");
