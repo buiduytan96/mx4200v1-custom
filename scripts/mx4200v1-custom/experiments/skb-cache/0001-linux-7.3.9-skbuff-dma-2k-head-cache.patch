@@ -1,0 +1,117 @@
+diff --git a/include/linux/skbuff.h b/include/linux/skbuff.h
+index 41fa7d1..32ce0c7 100644
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -1371,6 +1371,7 @@ void skb_attempt_defer_free(struct sk_buff *skb);
+ u32 napi_skb_cache_get_bulk(void **skbs, u32 n);
+ struct sk_buff *napi_build_skb(void *data, unsigned int frag_size);
+ struct sk_buff *slab_build_skb(void *data);
++struct sk_buff *alloc_skb_dma_2k(void);
+ 
+ /**
+  * alloc_skb - allocate a network buffer
+diff --git a/net/core/skbuff.c b/net/core/skbuff.c
+index e39fdf3..4fb3154 100644
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -119,6 +119,23 @@ static struct kmem_cache *skbuff_ext_cache __ro_after_init;
+ #define SKB_SMALL_HEAD_HEADROOM						\
+ 	SKB_WITH_OVERHEAD(SKB_SMALL_HEAD_CACHE_SIZE)
+ 
++/* Dedicated cache for 2 KiB DMA-safe skb heads.  All geometry is checked
++ * at compile time: this experiment only supports the checked arm64 7.3.9
++ * layout (2432 B object, 2112 B data area before skb_shared_info).  The
++ * usercopy window ends where skb_shared_info begins.
++ */
++#define SKB_DMA_2K_DATA_SIZE	2048U
++#define SKB_DMA_2K_HEAD_SIZE		\
++	ALIGN(SKB_HEAD_ALIGN(SKB_DMA_2K_DATA_SIZE), ARCH_DMA_MINALIGN)
++#define SKB_DMA_2K_HEADROOM	SKB_WITH_OVERHEAD(SKB_DMA_2K_HEAD_SIZE)
++
++static_assert(IS_ALIGNED(SKB_DMA_2K_HEAD_SIZE, ARCH_DMA_MINALIGN));
++static_assert(SKB_DMA_2K_HEAD_SIZE == 2432);
++static_assert(SKB_DMA_2K_HEADROOM == 2112);
++static_assert(SKB_DMA_2K_HEADROOM >= SKB_DMA_2K_DATA_SIZE);
++
++static struct kmem_cache *skb_dma_2k_head_cache __ro_after_init;
++
+ /* kcm_write_msgs() relies on casting paged frags to bio_vec to use
+  * iov_iter_bvec(). These static asserts ensure the cast is valid is long as the
+  * netmem is a page.
+@@ -469,6 +486,57 @@ struct sk_buff *slab_build_skb(void *data)
+ }
+ EXPORT_SYMBOL(slab_build_skb);
+ 
++/**
++ * alloc_skb_dma_2k - allocate an skb with a dedicated 2 KiB DMA-safe head
++ *
++ * The head is a kernel-owned cache object with an exact 2432 byte
++ * object/stride (ARCH_DMA_MINALIGN aligned), 2112 bytes of linear room
++ * before skb_shared_info, and a usercopy window ending at that shared info.
++ * No slab_build_skb()/krealloc() is used: ksize() must match the compile-time
++ * object size, otherwise the object is returned and NULL makes the caller
++ * fall back to alloc_skb().  Allocation is non-sleeping (GFP_ATOMIC) for the
++ * NSS refill softirq path; the cache is kernel-owned so skbs may outlive a
++ * module.  Returns NULL when the cache is unavailable or allocation fails.
++ */
++struct sk_buff *alloc_skb_dma_2k(void)
++{
++	struct sk_buff *skb;
++	void *data;
++	unsigned int size;
++
++	if (unlikely(!skb_dma_2k_head_cache))
++		return NULL;
++
++	data = kmem_cache_alloc(skb_dma_2k_head_cache,
++				GFP_ATOMIC | __GFP_NOMEMALLOC | __GFP_NOWARN);
++	if (unlikely(!data))
++		return NULL;
++
++	size = ksize(data);
++	if (unlikely(size != SKB_DMA_2K_HEAD_SIZE)) {
++		kmem_cache_free(skb_dma_2k_head_cache, data);
++		return NULL;
++	}
++
++	skb = NULL;
++	if (!in_hardirq() && !irqs_disabled()) {
++		local_bh_disable();
++		skb = napi_skb_cache_get(false);
++		local_bh_enable();
++	}
++	if (unlikely(!skb))
++		skb = kmem_cache_alloc(net_hotdata.skbuff_cache, GFP_ATOMIC);
++	if (unlikely(!skb)) {
++		kmem_cache_free(skb_dma_2k_head_cache, data);
++		return NULL;
++	}
++
++	skbuff_clear(skb);
++	__finalize_skb_around(skb, data, size);
++	return skb;
++}
++EXPORT_SYMBOL_GPL(alloc_skb_dma_2k);
++
+ /* Caller must provide SKB that is memset cleared */
+ static void __build_skb_around(struct sk_buff *skb, void *data,
+ 			       unsigned int frag_size)
+@@ -5305,6 +5373,18 @@ void __init skb_init(void)
+ 						0,
+ 						SKB_SMALL_HEAD_HEADROOM,
+ 						NULL);
++	/* Kernel-owned optional cache; failure only disables this path so NSS
++	 * falls back to alloc_skb().
++	 */
++	skb_dma_2k_head_cache =
++		kmem_cache_create_usercopy("skbuff_dma_2k",
++					   SKB_DMA_2K_HEAD_SIZE,
++					   ARCH_DMA_MINALIGN,
++					   FLAG_SKB_NO_MERGE,
++					   0,
++					   SKB_DMA_2K_HEADROOM,
++					   NULL);
++
+ 	skb_extensions_init();
+ }
+ 
