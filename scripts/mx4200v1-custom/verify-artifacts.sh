@@ -201,6 +201,24 @@ require_marker_file uas.ko "MX4DBG evt=USB_"
 require_marker "MX4DBG evt=USB_QMP_POWER result=ok pcs=0x%08x" "$VMLINUX"
 require_marker_file xhci-hcd.ko "MX4DBG evt=USB_XHCI_BOOT_PORTSC bus=%u port=%u %s 0x%08x"
 
+# Optional 2 KiB skb-head cache: compile-time opt-in, runtime default off.
+NSS_KO=$(find "$tmp/rootfs/lib/modules" -name nss-wifi-drv.ko -print -quit)
+[[ -n "$NSS_KO" ]] || fail "nss-wifi-drv.ko missing for skb cache check"
+if [[ "${MX4200V1_SKB_CACHE:-0}" == "1" ]]; then
+	SYMVERS="${VMLINUX%/*}/Module.symvers"
+	[[ -f "$SYMVERS" ]] || fail "Module.symvers missing next to VMLINUX: $SYMVERS"
+	awk -F '\t' '$2 == "alloc_skb_dma_2k" { found = 1 } END { exit found ? 0 : 1 }' "$SYMVERS" ||
+		fail "opt-in kernel helper export missing in $SYMVERS"
+	require_marker_file nss-wifi-drv.ko "skb_cache_2k"
+	grep -a -q -F 'alloc_skb_dma_2k' "$NSS_KO" ||
+		fail "opt-in module does not reference kernel helper"
+	echo "opt-in skb cache OK: kernel export next to VMLINUX and module switch present (stripped-safe)"
+else
+	if grep -a -q -F 'skb_cache_2k' "$NSS_KO"; then
+		fail "default build nss-wifi-drv.ko contains skb_cache_2k; rebuild without MX4200V1_SKB_CACHE=1"
+	fi
+fi
+
 cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.init" ||
 	fail "rootfs nss-wifi.init does not match packaged source"
 cmp -s "$tmp/rootfs/lib/upgrade/platform.sh" "$ROOT/target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh" ||

@@ -70,17 +70,19 @@ fi
 echo "NSS-DIAG STALE-READ MUTATION OK: READ_ONCE removal caught (rc=$stale_rc)"
 
 build_harness() {
-	local src="$1" out="$2"
+	local src="$1" out="$2" extra="${3:-}"
 	local dir
 	dir=$(mktemp -d "$TMP/harness.XXXXXX")
 	python3 "$TESTS/nss_refill_extract.py" extract "$src" "$dir/nss_refill_generated.h"
 	"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-		-Wno-sign-compare -I"$dir" -I"$SRC" \
+		-Wno-sign-compare $extra -I"$dir" -I"$SRC" \
 		"$TESTS/nss_refill_harness.c" -o "$out"
 }
 
 build_harness "$SRC/nss_ring.c" "$TMP/nss_refill_harness"
 "$TMP/nss_refill_harness"
+build_harness "$SRC/nss_ring.c" "$TMP/nss_refill_harness_optin" "-DNSS_SKB_CACHE_2K=1"
+"$TMP/nss_refill_harness_optin"
 
 # Mutation: swap the two caller source arguments only; compile/run real
 # extracted callers and require failure.

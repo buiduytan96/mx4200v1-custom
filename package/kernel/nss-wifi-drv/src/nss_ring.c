@@ -13,6 +13,8 @@
  */
 
 #include <linux/cleanup.h>
+#include <linux/cache.h>
+#include <linux/jump_label.h>
 #include <linux/gfp.h>
 #include <linux/interrupt.h>
 #include <linux/of_irq.h>
@@ -618,6 +620,33 @@ static int nss_lent_init(struct nss_core *core, u32 n)
 	return 0;
 }
 
+#ifdef NSS_SKB_CACHE_2K
+#if NSS_EMPTY_BUFFER_SIZE != 1984 || L1_CACHE_BYTES != 64
+#error "skb 2K head cache requires 1984 B buffer and 64 B L1 cache"
+#endif
+static bool nss_skb_cache_2k;
+module_param_named(skb_cache_2k, nss_skb_cache_2k, bool, 0644);
+MODULE_PARM_DESC(skb_cache_2k,
+		 "Use the 2 KiB DMA skb-head cache at core start (default off)");
+static DEFINE_STATIC_KEY_FALSE(nss_skb_cache_2k_key);
+
+static struct sk_buff *nss_alloc_empty_skb(void)
+{
+	struct sk_buff *skb;
+
+	if (NSS_EMPTY_BUFFER_ALLOC != 2048)
+		return alloc_skb(NSS_EMPTY_BUFFER_ALLOC, GFP_ATOMIC);
+	if (!static_branch_unlikely(&nss_skb_cache_2k_key))
+		return alloc_skb(NSS_EMPTY_BUFFER_ALLOC, GFP_ATOMIC);
+
+	skb = alloc_skb_dma_2k();
+	if (skb)
+		return skb;
+
+	return alloc_skb(NSS_EMPTY_BUFFER_ALLOC, GFP_ATOMIC);
+}
+#endif
+
 static int nss_refill(struct nss_core *core, int budget,
 		      enum nss_refill_src src)
 {
@@ -651,7 +680,11 @@ static int nss_refill(struct nss_core *core, int budget,
 		 * carved out of the per-CPU fragment cache, where each one in
 		 * flight would pin the whole page it came from.
 		 */
+#ifdef NSS_SKB_CACHE_2K
+		skb = nss_alloc_empty_skb();
+#else
 		skb = alloc_skb(size, GFP_ATOMIC);
+#endif
 		if (!skb) {
 			stop = NSS_REFILL_STOP_ALLOC_FAIL;
 			pr_info_ratelimited("MX4DBG evt=NSS_REFILL_FAIL reason=alloc_skb\n");
@@ -965,8 +998,18 @@ int nss_rings_start(struct nss_core *core)
 	nss_csum_obs_reset(&core->csum_obs);
 	nss_csum_diag_reset(&core->csum_diag);
 	core->ndev = alloc_netdev_dummy(0);
-	if (!core->ndev)
+	if (!core->ndev) {
+#ifdef NSS_SKB_CACHE_2K
+		static_branch_disable(&nss_skb_cache_2k_key);
+#endif
 		return -ENOMEM;
+	}
+#ifdef NSS_SKB_CACHE_2K
+	if (nss_skb_cache_2k && cache_line_size() == 64)
+		static_branch_enable(&nss_skb_cache_2k_key);
+	else
+		static_branch_disable(&nss_skb_cache_2k_key);
+#endif
 
 	/* Empty buffers fill the table up to the pool ceiling, so transmitted
 	 * frames need room of their own beside them.
@@ -1041,6 +1084,9 @@ void nss_rings_quiesce(struct nss_core *core)
 void nss_rings_stop(struct nss_core *core)
 {
 	int i;
+#ifdef NSS_SKB_CACHE_2K
+	static_branch_disable(&nss_skb_cache_2k_key);
+#endif
 
 	for (i = 0; i < NSS_CAUSE_MAX; i++) {
 		struct nss_irq_ctx *ctx = &core->irq[i];

@@ -1,23 +1,29 @@
 diff --git a/include/linux/skbuff.h b/include/linux/skbuff.h
-index 41fa7d1..32ce0c7 100644
+index 41fa7d1..aaf32be 100644
 --- a/include/linux/skbuff.h
 +++ b/include/linux/skbuff.h
-@@ -1371,6 +1371,7 @@ void skb_attempt_defer_free(struct sk_buff *skb);
+@@ -1371,6 +1371,9 @@ void skb_attempt_defer_free(struct sk_buff *skb);
  u32 napi_skb_cache_get_bulk(void **skbs, u32 n);
  struct sk_buff *napi_build_skb(void *data, unsigned int frag_size);
  struct sk_buff *slab_build_skb(void *data);
++#ifdef NSS_SKB_CACHE_2K
 +struct sk_buff *alloc_skb_dma_2k(void);
++#endif
  
  /**
   * alloc_skb - allocate a network buffer
 diff --git a/net/core/skbuff.c b/net/core/skbuff.c
-index e39fdf3..4fb3154 100644
+index e39fdf3..5e9da23 100644
 --- a/net/core/skbuff.c
 +++ b/net/core/skbuff.c
-@@ -119,6 +119,23 @@ static struct kmem_cache *skbuff_ext_cache __ro_after_init;
+@@ -119,6 +119,28 @@ static struct kmem_cache *skbuff_ext_cache __ro_after_init;
  #define SKB_SMALL_HEAD_HEADROOM						\
  	SKB_WITH_OVERHEAD(SKB_SMALL_HEAD_CACHE_SIZE)
  
++#ifdef NSS_SKB_CACHE_2K
++#if defined(CONFIG_KASAN) || defined(CONFIG_KFENCE) || defined(CONFIG_SLUB_DEBUG)
++#error "NSS_SKB_CACHE_2K requires the checked non-debug SLUB layout"
++#endif
 +/* Dedicated cache for 2 KiB DMA-safe skb heads.  All geometry is checked
 + * at compile time: this experiment only supports the checked arm64 7.3.9
 + * layout (2432 B object, 2112 B data area before skb_shared_info).  The
@@ -34,14 +40,16 @@ index e39fdf3..4fb3154 100644
 +static_assert(SKB_DMA_2K_HEADROOM >= SKB_DMA_2K_DATA_SIZE);
 +
 +static struct kmem_cache *skb_dma_2k_head_cache __ro_after_init;
++#endif
 +
  /* kcm_write_msgs() relies on casting paged frags to bio_vec to use
   * iov_iter_bvec(). These static asserts ensure the cast is valid is long as the
   * netmem is a page.
-@@ -469,6 +486,57 @@ struct sk_buff *slab_build_skb(void *data)
+@@ -469,6 +491,59 @@ struct sk_buff *slab_build_skb(void *data)
  }
  EXPORT_SYMBOL(slab_build_skb);
  
++#ifdef NSS_SKB_CACHE_2K
 +/**
 + * alloc_skb_dma_2k - allocate an skb with a dedicated 2 KiB DMA-safe head
 + *
@@ -92,14 +100,16 @@ index e39fdf3..4fb3154 100644
 +	return skb;
 +}
 +EXPORT_SYMBOL_GPL(alloc_skb_dma_2k);
++#endif
 +
  /* Caller must provide SKB that is memset cleared */
  static void __build_skb_around(struct sk_buff *skb, void *data,
  			       unsigned int frag_size)
-@@ -5305,6 +5373,18 @@ void __init skb_init(void)
+@@ -5305,6 +5380,20 @@ void __init skb_init(void)
  						0,
  						SKB_SMALL_HEAD_HEADROOM,
  						NULL);
++#ifdef NSS_SKB_CACHE_2K
 +	/* Kernel-owned optional cache; failure only disables this path so NSS
 +	 * falls back to alloc_skb().
 +	 */
@@ -111,6 +121,7 @@ index e39fdf3..4fb3154 100644
 +					   0,
 +					   SKB_DMA_2K_HEADROOM,
 +					   NULL);
++#endif
 +
  	skb_extensions_init();
  }

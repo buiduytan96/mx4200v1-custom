@@ -92,5 +92,13 @@ if grep -qE '^CONFIG_TARGET_qualcommax_(ipq60xx|ipq50xx)=y$' "$resolved"; then
 	fail=1
 fi
 
+if [[ "${MX4200V1_SKB_CACHE:-0}" == 1 ]]; then
+	grep -qxF 'CONFIG_KERNEL_CFLAGS="-DNSS_SKB_CACHE_2K=1"' "$resolved" || {
+		echo "opt-in skb cache flag missing" >&2; fail=1; }
+else
+	if grep -q '^CONFIG_KERNEL_CFLAGS=.*NSS_SKB_CACHE_2K' "$resolved"; then
+		echo "default build must not enable skb cache" >&2; fail=1
+	fi
+fi
 (( fail == 0 )) || { echo "config verification FAILED" >&2; exit 1; }
 echo "config verification OK: requested symbols kept, single MX4200v1 image"

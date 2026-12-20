@@ -69,7 +69,7 @@ static inline void nss_csum_diag_reset(struct nss_csum_diag *d)
 #define NSS_H2N_RINGS 11
 #define NSS_H2N_RING_EMPTY_BUF 0
 #define NSS_H2N_BUFFER_EMPTY 0
-#define NET_SKB_PAD 32
+#define NET_SKB_PAD 64
 #define NSS_EMPTY_BUFFER_SIZE 1984
 #define NSS_EMPTY_BUFFER_ALLOC (NSS_EMPTY_BUFFER_SIZE + NET_SKB_PAD)
 #define NSS_H2N_INTR_EMPTY_BUF 0
@@ -187,6 +187,7 @@ static int first_request_seq = -1, first_request_posted = -1;
 static int first_request_csum = -1;
 static int first_request_diag_reset = -1;
 static int netdev_dummy;
+static int fail_netdev_dummy;
 static int nss_poll_sos(struct napi_struct *napi, int budget);
 typedef int (*nss_poll_t)(struct napi_struct *napi, int budget);
 static inline void disable_irq_nosync(int irq)
@@ -207,6 +208,8 @@ static inline const char *dev_name(const void *dev)
 static inline void *alloc_netdev_dummy(int n)
 {
 	(void)n;
+	if (fail_netdev_dummy)
+		return NULL;
 	return &netdev_dummy;
 }
 static inline int nss_pool_ceiling(void) { return 8; }
@@ -313,6 +316,40 @@ static struct nss_if_mem_map test_map;
 
 #define BAD_DMA ((dma_addr_t)0xdeadbeefULL)
 
+#ifdef NSS_SKB_CACHE_2K
+struct fake_static_key { bool enabled; };
+static unsigned int harness_cache_line_size = 64;
+static inline unsigned int cache_line_size(void)
+{
+	return harness_cache_line_size;
+}
+static bool nss_skb_cache_2k;
+static struct fake_static_key nss_skb_cache_2k_key;
+static int dma_alloc_calls, fail_dma_alloc_at = -1;
+#define static_branch_unlikely(key) ((key)->enabled)
+static inline void static_branch_enable(struct fake_static_key *k)
+{
+	k->enabled = true;
+}
+static inline void static_branch_disable(struct fake_static_key *k)
+{
+	k->enabled = false;
+}
+static struct sk_buff *alloc_skb_dma_2k(void)
+{
+	int idx = dma_alloc_calls++;
+
+	if (fail_dma_alloc_at >= 0 && idx == fail_dma_alloc_at)
+		return NULL;
+	if (skb_used >= (int)(sizeof(skb_pool) / sizeof(skb_pool[0]))) {
+		fprintf(stderr, "harness skb pool exhausted\n");
+		exit(2);
+	}
+	memset(&skb_pool[skb_used], 0, sizeof(skb_pool[0]));
+	return &skb_pool[skb_used++];
+}
+#endif
+
 static void reset_stubs(void)
 {
 	alloc_calls = map_calls = lent_calls = unmap_calls = free_calls = 0;
@@ -322,6 +359,14 @@ static void reset_stubs(void)
 	first_request_diag_reset = -1;
 	csum_diag_reset_calls = 0;
 	fail_alloc_at = fail_map_at = fail_lent_at = -1;
+#ifdef NSS_SKB_CACHE_2K
+	dma_alloc_calls = 0;
+	fail_dma_alloc_at = -1;
+	nss_skb_cache_2k = false;
+	nss_skb_cache_2k_key.enabled = false;
+	harness_cache_line_size = 64;
+	fail_netdev_dummy = 0;
+#endif
 	next_dma = 0x1000;
 }
 
@@ -782,6 +827,85 @@ static void case_partial_and_zero_failures(void)
 	expect_val(&c, "lent-zero", "refill_partial_sos", 0);
 }
 
+#ifdef NSS_SKB_CACHE_2K
+static void case_skb_cache_optin(void)
+{
+	struct nss_core core;
+	struct capture c;
+	int rc;
+
+	/* Default off: old alloc_skb path, helper never called. */
+	init_core(&core);
+	rc = nss_refill(&core, 1, NSS_REFILL_SRC_SOS);
+	expect_int("optin-off", "return", rc, 1);
+	expect_int("optin-off", "alloc calls", alloc_calls, 1);
+	expect_int("optin-off", "dma alloc calls", dma_alloc_calls, 0);
+
+	/* Non-64B cache line leaves the DMA cache key disabled. */
+	init_core(&core);
+	nss_skb_cache_2k = true;
+	harness_cache_line_size = 128;
+	rc = nss_rings_start(&core);
+	expect_int("optin-line", "rings_start rc", rc, 0);
+	expect_int("optin-line", "key enabled",
+		   nss_skb_cache_2k_key.enabled, 0);
+
+	/* alloc_netdev_dummy failure must not enable the key. */
+	init_core(&core);
+	nss_skb_cache_2k = true;
+	fail_netdev_dummy = 1;
+	rc = nss_rings_start(&core);
+	expect_int("optin-enomem", "rings_start rc", rc, -ENOMEM);
+	expect_int("optin-enomem", "key enabled",
+		   nss_skb_cache_2k_key.enabled, 0);
+
+	/* rings_start latches the opt-in switch before refill. */
+	init_core(&core);
+	nss_skb_cache_2k = true;
+	rc = nss_rings_start(&core);
+	expect_int("optin-latch", "rings_start rc", rc, 0);
+	expect_int("optin-latch", "key enabled",
+		   nss_skb_cache_2k_key.enabled, 1);
+	init_core(&core);
+	nss_skb_cache_2k = true;
+	nss_skb_cache_2k_key.enabled = true;
+	rc = nss_refill(&core, 1, NSS_REFILL_SRC_SOS);
+	expect_int("optin-on", "return", rc, 1);
+	expect_int("optin-on", "alloc calls", alloc_calls, 0);
+	expect_int("optin-on", "dma alloc calls", dma_alloc_calls, 1);
+	expect_int("optin-on", "map calls", map_calls, 1);
+	expect_int("optin-on", "doorbell calls", doorbell_calls, 1);
+
+	/* Dedicated cache fails: fallback alloc_skb one time. */
+	init_core(&core);
+	nss_skb_cache_2k = true;
+	nss_skb_cache_2k_key.enabled = true;
+	fail_dma_alloc_at = 0;
+	rc = nss_refill(&core, 1, NSS_REFILL_SRC_SOS);
+	expect_int("optin-fallback", "return", rc, 1);
+	expect_int("optin-fallback", "alloc calls", alloc_calls, 1);
+	expect_int("optin-fallback", "dma alloc calls", dma_alloc_calls, 1);
+	expect_int("optin-fallback", "map calls", map_calls, 1);
+	expect_int("optin-fallback", "printk calls", printk_calls, 0);
+
+	/* Both paths fail: clean stop with one diagnostic. */
+	init_core(&core);
+	nss_skb_cache_2k = true;
+	nss_skb_cache_2k_key.enabled = true;
+	fail_dma_alloc_at = 0;
+	fail_alloc_at = 0;
+	rc = nss_refill(&core, 1, NSS_REFILL_SRC_SOS);
+	expect_int("optin-fail", "return", rc, 0);
+	expect_int("optin-fail", "alloc calls", alloc_calls, 1);
+	expect_int("optin-fail", "dma alloc calls", dma_alloc_calls, 1);
+	expect_int("optin-fail", "map calls", map_calls, 0);
+	expect_int("optin-fail", "printk calls", printk_calls, 1);
+	render(&core, &c);
+	expect_val(&c, "optin-fail", "refill_zero_sos", 1);
+	expect_val(&c, "optin-fail", "refill_fail_alloc_sos", 1);
+}
+#endif
+
 static void case_sos_poll_and_source_separation(void)
 {
 	struct nss_core core;
@@ -928,6 +1052,9 @@ int main(void)
 	case_budget_small_and_zero();
 	case_cap_and_ring_zero();
 	case_partial_and_zero_failures();
+#ifdef NSS_SKB_CACHE_2K
+	case_skb_cache_optin();
+#endif
 	case_sos_poll_and_source_separation();
 	case_isr_and_reset_wiring();
 	case_reset_snapshot();

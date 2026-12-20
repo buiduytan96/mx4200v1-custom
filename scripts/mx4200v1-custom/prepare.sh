@@ -11,6 +11,19 @@ BASE_COMMIT=eae922e512a38f052f4a1cacdefc2f812c72fc4f
 SEED=configs/mx4200v1-custom.config
 OVERLAY=custom-rootfs
 VERIFY="$ROOT/scripts/mx4200v1-custom/verify-config.sh"
+SKB_CACHE_2K="${MX4200V1_SKB_CACHE:-0}"
+case "$SKB_CACHE_2K" in
+	0|1) ;;
+	*) echo "MX4200V1_SKB_CACHE must be 0 or 1" >&2; exit 1 ;;
+esac
+if [[ "$SKB_CACHE_2K" == 1 ]]; then
+	[[ -f target/linux/qualcommax/patches-7.3/0999-net-core-skbuff-add-dma-2k-head-cache.patch ]] || {
+		echo "opt-in skb cache kernel patch missing" >&2; exit 1; }
+	grep -q 'ifdef NSS_SKB_CACHE_2K' target/linux/qualcommax/patches-7.3/0999-net-core-skbuff-add-dma-2k-head-cache.patch || {
+		echo "opt-in skb cache kernel guard missing" >&2; exit 1; }
+	grep -q 'NSS_SKB_CACHE_2K' package/kernel/nss-wifi-drv/src/nss_ring.c || {
+		echo "opt-in skb cache module guard missing" >&2; exit 1; }
+fi
 
 gawk --version 2>/dev/null | grep GNU >/dev/null || { echo "GNU awk (gawk) is required" >&2; exit 1; }
 wget --version 2>/dev/null | grep GNU >/dev/null || { echo "GNU wget is required" >&2; exit 1; }
@@ -40,8 +53,19 @@ done < <(grep -E '^src-git[[:space:]]' feeds.conf.default)
 ./scripts/feeds install -a
 
 cp "$SEED" .config
+if [[ "$SKB_CACHE_2K" == 1 ]]; then
+	printf 'CONFIG_KERNEL_CFLAGS="-DNSS_SKB_CACHE_2K=1"\n' >> .config
+fi
 make defconfig
 bash "$VERIFY" "$SEED" .config
+if [[ "$SKB_CACHE_2K" == 1 ]]; then
+	grep -qxF 'CONFIG_KERNEL_CFLAGS="-DNSS_SKB_CACHE_2K=1"' .config || {
+		echo "opt-in skb cache build flag missing from resolved config" >&2; exit 1; }
+else
+	if grep -q '^CONFIG_KERNEL_CFLAGS=.*NSS_SKB_CACHE_2K' .config; then
+		echo "default build unexpectedly enables skb cache" >&2; exit 1
+	fi
+fi
 
 # Copy only the overlay files; keep anything else already present in files/.
 mkdir -p files
