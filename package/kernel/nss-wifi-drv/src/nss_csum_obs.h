@@ -63,9 +63,14 @@ static inline void nss_csum_obs_flush(struct nss_csum_obs *obs, int queue,
 	if (queue < 0 || queue >= NSS_CSUM_OBS_QUEUES)
 		return;
 
-	for (c = 0; c < NSS_CSUM_OBS_CLASSES; c++)
-		if (batch->count[c])
-			obs->q[queue].count[c] += batch->count[c];
+	for (c = 0; c < NSS_CSUM_OBS_CLASSES; c++) {
+		u64 val;
+
+		if (!batch->count[c])
+			continue;
+		val = READ_ONCE(obs->q[queue].count[c]);
+		WRITE_ONCE(obs->q[queue].count[c], val + batch->count[c]);
+	}
 }
 
 /* Cold lifecycle paths only: explicit init in probe and reset at ring start
@@ -77,7 +82,7 @@ static inline void nss_csum_obs_reset(struct nss_csum_obs *obs)
 
 	for (q = 0; q < NSS_CSUM_OBS_QUEUES; q++)
 		for (c = 0; c < NSS_CSUM_OBS_CLASSES; c++)
-			obs->q[q].count[c] = 0;
+			WRITE_ONCE(obs->q[q].count[c], 0);
 }
 
 static inline void nss_csum_obs_init(struct nss_csum_obs *obs)
