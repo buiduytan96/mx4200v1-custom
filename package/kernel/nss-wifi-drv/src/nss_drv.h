@@ -32,6 +32,8 @@
 #define NSS_H2N_RINGS		11
 #define NSS_N2H_RINGS		5
 #define NSS_RING_ENTRIES	128
+/* The refill guard keeps next != nss_index, so at most entries-1 are usable. */
+#define NSS_RING_USABLE_ENTRIES	(NSS_RING_ENTRIES - 1)
 
 /* Each ring is allocated with two descriptors of slack that neither side ever
  * addresses. They set the stride between one ring's base and the next.
@@ -443,7 +445,7 @@ struct nss_core {
 	u64 tx_dup;		/* transmitted buffers the firmware returned again */
 
 	/* Debug-only SOS/refill counters; reset at each ring start. */
-	struct nss_diag diag;
+	struct nss_diag diag __aligned(64);
 
 	/* Every buffer lent to the firmware, so that halting the core can
 	 * take them back. The descriptor that lent one cannot be used for

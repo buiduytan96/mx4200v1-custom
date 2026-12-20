@@ -19,6 +19,7 @@
 #include <linux/clk.h>
 #include <linux/ctype.h>
 #include <linux/debugfs.h>
+#include <linux/err.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -1474,6 +1475,7 @@ static int nss_probe(struct platform_device *pdev)
 	struct nss_core *core;
 	u32 load_addr, rate;
 	struct resource *res;
+	struct dentry *diag_file;
 	int ret;
 
 	pr_info("MX4DBG evt=NSS_PROBE start\n");
@@ -1614,10 +1616,12 @@ static int nss_probe(struct platform_device *pdev)
 			    &nss_mesh_fops);
 	debugfs_create_file("redir", 0400, core->debugfs, core,
 			    &nss_redir_fops);
-	debugfs_create_file("diag", 0400, core->debugfs, core,
-			    &nss_diag_fops);
-
-	pr_info("MX4DBG evt=NSS_DIAG result=ok file=diag\n");
+	diag_file = debugfs_create_file("diag", 0400, core->debugfs, core,
+					&nss_diag_fops);
+	if (!IS_ERR_OR_NULL(diag_file))
+		pr_info("MX4DBG evt=NSS_DIAG result=ok file=diag\n");
+	else
+		pr_info("MX4DBG evt=NSS_DIAG result=fail file=diag\n");
 	pr_info("MX4DBG evt=NSS_PROBE result=ok\n");
 	return 0;
 }

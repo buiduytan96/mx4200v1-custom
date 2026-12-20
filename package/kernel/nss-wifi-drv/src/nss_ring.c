@@ -672,7 +672,8 @@ static int nss_refill(struct nss_core *core, int budget,
 		nss_doorbell(core, NSS_H2N_INTR_EMPTY_BUF);
 	}
 
-	nss_diag_refill_done(&core->diag, src, budget, filled, stop);
+	nss_diag_refill_done(&core->diag, src, budget, filled, stop,
+			     NSS_RING_USABLE_ENTRIES);
 
 	return filled;
 }

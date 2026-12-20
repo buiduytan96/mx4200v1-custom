@@ -4,8 +4,13 @@
 
 /* Debug-only per-core counters for the SOS/refill path. The caller provides
  * u64, atomic64_t and the kernel atomic64 accessors; the same header is
- * compiled by the offline userspace unit test with real atomic builtins.
- * Updates are batched once per refill/poll, never per buffer.
+ * compiled by offline tests with real atomic builtins.
+ *
+ * Ring structure: NSS_RING_ENTRIES=128 descriptors, but the h2n refill loop
+ * keeps one slot empty (next == nss_index stops it), so at most 127 buffers
+ * can be posted per call. The outcome target is min(budget, ring usable).
+ * Updates are one outcome atomic per refill call (plus one posted atomic
+ * when filled>0), never per buffer.
  */
 enum nss_refill_src {
 	NSS_REFILL_SRC_SOS = 0,
@@ -24,50 +29,56 @@ enum nss_refill_stop {
 };
 
 struct nss_diag {
+	atomic64_t snapshot_seq;
 	atomic64_t irq_sos;
 	atomic64_t sos_polls;
-	atomic64_t sos_polls_zero;
-	atomic64_t refill_calls[NSS_DIAG_SRC_MAX];
 	atomic64_t refill_posted[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_full[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_partial[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_zero[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_zero_cap[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_zero_ring_full[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_zero_alloc[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_zero_map[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_zero_lent[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_zero_other[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_fail_alloc[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_fail_map[NSS_DIAG_SRC_MAX];
-	atomic64_t refill_fail_lent[NSS_DIAG_SRC_MAX];
+	atomic64_t full_budget[NSS_DIAG_SRC_MAX];
+	atomic64_t full_ring[NSS_DIAG_SRC_MAX];
+	atomic64_t full_other[NSS_DIAG_SRC_MAX];
+	atomic64_t partial_ring[NSS_DIAG_SRC_MAX];
+	atomic64_t partial_cap[NSS_DIAG_SRC_MAX];
+	atomic64_t partial_alloc[NSS_DIAG_SRC_MAX];
+	atomic64_t partial_map[NSS_DIAG_SRC_MAX];
+	atomic64_t partial_lent[NSS_DIAG_SRC_MAX];
+	atomic64_t partial_other[NSS_DIAG_SRC_MAX];
+	atomic64_t zero_cap[NSS_DIAG_SRC_MAX];
+	atomic64_t zero_ring[NSS_DIAG_SRC_MAX];
+	atomic64_t zero_alloc[NSS_DIAG_SRC_MAX];
+	atomic64_t zero_map[NSS_DIAG_SRC_MAX];
+	atomic64_t zero_lent[NSS_DIAG_SRC_MAX];
+	atomic64_t zero_other[NSS_DIAG_SRC_MAX];
 };
 
 typedef void (*nss_diag_emit_fn)(void *ctx, const char *key, u64 value);
 
+/* Odd seq means reset in progress; even seq is a complete generation. */
 static inline void nss_diag_reset(struct nss_diag *d)
 {
 	unsigned int src;
 
+	atomic64_inc(&d->snapshot_seq);
 	atomic64_set(&d->irq_sos, 0);
 	atomic64_set(&d->sos_polls, 0);
-	atomic64_set(&d->sos_polls_zero, 0);
 	for (src = 0; src < NSS_DIAG_SRC_MAX; src++) {
-		atomic64_set(&d->refill_calls[src], 0);
 		atomic64_set(&d->refill_posted[src], 0);
-		atomic64_set(&d->refill_full[src], 0);
-		atomic64_set(&d->refill_partial[src], 0);
-		atomic64_set(&d->refill_zero[src], 0);
-		atomic64_set(&d->refill_zero_cap[src], 0);
-		atomic64_set(&d->refill_zero_ring_full[src], 0);
-		atomic64_set(&d->refill_zero_alloc[src], 0);
-		atomic64_set(&d->refill_zero_map[src], 0);
-		atomic64_set(&d->refill_zero_lent[src], 0);
-		atomic64_set(&d->refill_zero_other[src], 0);
-		atomic64_set(&d->refill_fail_alloc[src], 0);
-		atomic64_set(&d->refill_fail_map[src], 0);
-		atomic64_set(&d->refill_fail_lent[src], 0);
+		atomic64_set(&d->full_budget[src], 0);
+		atomic64_set(&d->full_ring[src], 0);
+		atomic64_set(&d->full_other[src], 0);
+		atomic64_set(&d->partial_ring[src], 0);
+		atomic64_set(&d->partial_cap[src], 0);
+		atomic64_set(&d->partial_alloc[src], 0);
+		atomic64_set(&d->partial_map[src], 0);
+		atomic64_set(&d->partial_lent[src], 0);
+		atomic64_set(&d->partial_other[src], 0);
+		atomic64_set(&d->zero_cap[src], 0);
+		atomic64_set(&d->zero_ring[src], 0);
+		atomic64_set(&d->zero_alloc[src], 0);
+		atomic64_set(&d->zero_map[src], 0);
+		atomic64_set(&d->zero_lent[src], 0);
+		atomic64_set(&d->zero_other[src], 0);
 	}
+	atomic64_inc(&d->snapshot_seq);
 }
 
 /* One atomic per actual SOS interrupt; other causes are not counted here. */
@@ -76,139 +87,232 @@ static inline void nss_diag_note_irq_sos(struct nss_diag *d)
 	atomic64_inc(&d->irq_sos);
 }
 
-/* One update per SOS NAPI poll, after its single refill call returned. */
+/* One atomic per SOS NAPI poll. sos_polls_zero is derived from SOS zero
+ * outcomes at emit (every SOS poll calls nss_refill() exactly once).
+ */
 static inline void nss_diag_sos_poll_done(struct nss_diag *d, int filled)
 {
+	(void)filled;
 	atomic64_inc(&d->sos_polls);
-	if (!filled)
-		atomic64_inc(&d->sos_polls_zero);
 }
 
-/* One batched update per nss_refill() call.
- * filled == 0: zero outcome and exactly one stop/no-op reason.
- * 0 < filled < budget: partial; any real alloc/map/lent failure is counted.
- * filled >= budget (budget > 0): full.
- * Cap, ring-full and no-op are not failures; only real error exits increment
- * refill_fail_*.
+/* Explicit, reachable target: min(budget, ring usable slots). */
+static inline int nss_diag_refill_target(int budget, int ring_capacity)
+{
+	if (budget <= 0 || ring_capacity <= 0)
+		return 0;
+	return budget < ring_capacity ? budget : ring_capacity;
+}
+
+/* One outcome atomic per nss_refill() call, plus one posted add if filled>0.
+ * filled==0: zero_* reason only (no-op cap/ring/other are not failures).
+ * 0<filled<target: partial_* reason; alloc/map/lent are real failures.
+ * filled>=target (target>0): full_* reason:
+ *   full_budget = stopped by budget (budget <= usable ring),
+ *   full_ring   = stopped by ring guard (filled == usable ring),
+ *   full_other  = reached target by cap/other stop.
+ * A failure stop before target is partial_*_fail, never full.
  */
 static inline void nss_diag_refill_done(struct nss_diag *d,
 					enum nss_refill_src src,
 					int budget, int filled,
-					enum nss_refill_stop stop)
+					enum nss_refill_stop stop,
+					int ring_capacity)
 {
+	int target;
+
 	if ((unsigned int)src >= NSS_DIAG_SRC_MAX)
 		return;
 
-	atomic64_inc(&d->refill_calls[src]);
+	target = nss_diag_refill_target(budget, ring_capacity);
 	if (filled > 0)
 		atomic64_add(filled, &d->refill_posted[src]);
 
 	if (filled <= 0) {
-		atomic64_inc(&d->refill_zero[src]);
 		switch (stop) {
 		case NSS_REFILL_STOP_CAP:
-			atomic64_inc(&d->refill_zero_cap[src]);
+			atomic64_inc(&d->zero_cap[src]);
 			break;
 		case NSS_REFILL_STOP_RING_FULL:
-			atomic64_inc(&d->refill_zero_ring_full[src]);
+			atomic64_inc(&d->zero_ring[src]);
 			break;
 		case NSS_REFILL_STOP_ALLOC_FAIL:
-			atomic64_inc(&d->refill_zero_alloc[src]);
-			atomic64_inc(&d->refill_fail_alloc[src]);
+			atomic64_inc(&d->zero_alloc[src]);
 			break;
 		case NSS_REFILL_STOP_MAP_FAIL:
-			atomic64_inc(&d->refill_zero_map[src]);
-			atomic64_inc(&d->refill_fail_map[src]);
+			atomic64_inc(&d->zero_map[src]);
 			break;
 		case NSS_REFILL_STOP_LENT_FAIL:
-			atomic64_inc(&d->refill_zero_lent[src]);
-			atomic64_inc(&d->refill_fail_lent[src]);
+			atomic64_inc(&d->zero_lent[src]);
 			break;
 		default:
-			atomic64_inc(&d->refill_zero_other[src]);
+			atomic64_inc(&d->zero_other[src]);
 			break;
 		}
 		return;
 	}
 
-	if (budget > 0 && filled >= budget)
-		atomic64_inc(&d->refill_full[src]);
-	else
-		atomic64_inc(&d->refill_partial[src]);
+	if (target > 0 && filled >= target) {
+		switch (stop) {
+		case NSS_REFILL_STOP_BUDGET:
+			atomic64_inc(&d->full_budget[src]);
+			break;
+		case NSS_REFILL_STOP_RING_FULL:
+			atomic64_inc(&d->full_ring[src]);
+			break;
+		default:
+			atomic64_inc(&d->full_other[src]);
+			break;
+		}
+		return;
+	}
 
 	switch (stop) {
+	case NSS_REFILL_STOP_RING_FULL:
+		atomic64_inc(&d->partial_ring[src]);
+		break;
+	case NSS_REFILL_STOP_CAP:
+		atomic64_inc(&d->partial_cap[src]);
+		break;
 	case NSS_REFILL_STOP_ALLOC_FAIL:
-		atomic64_inc(&d->refill_fail_alloc[src]);
+		atomic64_inc(&d->partial_alloc[src]);
 		break;
 	case NSS_REFILL_STOP_MAP_FAIL:
-		atomic64_inc(&d->refill_fail_map[src]);
+		atomic64_inc(&d->partial_map[src]);
 		break;
 	case NSS_REFILL_STOP_LENT_FAIL:
-		atomic64_inc(&d->refill_fail_lent[src]);
+		atomic64_inc(&d->partial_lent[src]);
 		break;
 	default:
+		atomic64_inc(&d->partial_other[src]);
 		break;
 	}
 }
 
-/* Stable key/value decimal lines for easy delta reads; read-only, no reset. */
+/* Read every atomic once into a local snapshot; totals/relations are computed
+ * from those same reads. snapshot_valid=0 means a reset overlapped this read
+ * (seq odd or changed); discard that sample. Concurrent traffic can still
+ * move individual counters; use delta of stable samples or idle reads.
+ */
 static inline void nss_diag_emit(struct nss_diag *d, nss_diag_emit_fn emit,
 				 void *ctx)
 {
-	u64 posted_total;
+	u64 seq_before = (u64)atomic64_read(&d->snapshot_seq);
+	u64 irq_sos = (u64)atomic64_read(&d->irq_sos);
+	u64 sos_polls = (u64)atomic64_read(&d->sos_polls);
+	u64 posted[NSS_DIAG_SRC_MAX];
+	u64 full_budget[NSS_DIAG_SRC_MAX];
+	u64 full_ring[NSS_DIAG_SRC_MAX];
+	u64 full_other[NSS_DIAG_SRC_MAX];
+	u64 partial_ring[NSS_DIAG_SRC_MAX];
+	u64 partial_cap[NSS_DIAG_SRC_MAX];
+	u64 partial_alloc[NSS_DIAG_SRC_MAX];
+	u64 partial_map[NSS_DIAG_SRC_MAX];
+	u64 partial_lent[NSS_DIAG_SRC_MAX];
+	u64 partial_other[NSS_DIAG_SRC_MAX];
+	u64 zero_cap[NSS_DIAG_SRC_MAX];
+	u64 zero_ring[NSS_DIAG_SRC_MAX];
+	u64 zero_alloc[NSS_DIAG_SRC_MAX];
+	u64 zero_map[NSS_DIAG_SRC_MAX];
+	u64 zero_lent[NSS_DIAG_SRC_MAX];
+	u64 zero_other[NSS_DIAG_SRC_MAX];
+	u64 seq_after;
+	u64 full[NSS_DIAG_SRC_MAX], partial[NSS_DIAG_SRC_MAX];
+	u64 zero[NSS_DIAG_SRC_MAX], calls[NSS_DIAG_SRC_MAX];
+	u64 zero_sos;
+	unsigned int src;
 
-	emit(ctx, "diag_version", 1);
-	emit(ctx, "irq_sos", (u64)atomic64_read(&d->irq_sos));
-	emit(ctx, "sos_polls", (u64)atomic64_read(&d->sos_polls));
-	emit(ctx, "sos_polls_zero", (u64)atomic64_read(&d->sos_polls_zero));
-	emit(ctx, "sos_zero_cap",
-	     (u64)atomic64_read(&d->refill_zero_cap[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "sos_zero_ring_full",
-	     (u64)atomic64_read(&d->refill_zero_ring_full[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "sos_zero_alloc_fail",
-	     (u64)atomic64_read(&d->refill_zero_alloc[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "sos_zero_map_fail",
-	     (u64)atomic64_read(&d->refill_zero_map[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "sos_zero_lent_fail",
-	     (u64)atomic64_read(&d->refill_zero_lent[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "sos_zero_other",
-	     (u64)atomic64_read(&d->refill_zero_other[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "refill_calls_sos",
-	     (u64)atomic64_read(&d->refill_calls[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "refill_calls_n2h",
-	     (u64)atomic64_read(&d->refill_calls[NSS_REFILL_SRC_N2H]));
+	for (src = 0; src < NSS_DIAG_SRC_MAX; src++) {
+		posted[src] = (u64)atomic64_read(&d->refill_posted[src]);
+		full_budget[src] = (u64)atomic64_read(&d->full_budget[src]);
+		full_ring[src] = (u64)atomic64_read(&d->full_ring[src]);
+		full_other[src] = (u64)atomic64_read(&d->full_other[src]);
+		partial_ring[src] = (u64)atomic64_read(&d->partial_ring[src]);
+		partial_cap[src] = (u64)atomic64_read(&d->partial_cap[src]);
+		partial_alloc[src] = (u64)atomic64_read(&d->partial_alloc[src]);
+		partial_map[src] = (u64)atomic64_read(&d->partial_map[src]);
+		partial_lent[src] = (u64)atomic64_read(&d->partial_lent[src]);
+		partial_other[src] = (u64)atomic64_read(&d->partial_other[src]);
+		zero_cap[src] = (u64)atomic64_read(&d->zero_cap[src]);
+		zero_ring[src] = (u64)atomic64_read(&d->zero_ring[src]);
+		zero_alloc[src] = (u64)atomic64_read(&d->zero_alloc[src]);
+		zero_map[src] = (u64)atomic64_read(&d->zero_map[src]);
+		zero_lent[src] = (u64)atomic64_read(&d->zero_lent[src]);
+		zero_other[src] = (u64)atomic64_read(&d->zero_other[src]);
+		full[src] = full_budget[src] + full_ring[src] + full_other[src];
+		partial[src] = partial_ring[src] + partial_cap[src] +
+			       partial_alloc[src] + partial_map[src] +
+			       partial_lent[src] + partial_other[src];
+		zero[src] = zero_cap[src] + zero_ring[src] + zero_alloc[src] +
+			    zero_map[src] + zero_lent[src] + zero_other[src];
+		calls[src] = full[src] + partial[src] + zero[src];
+	}
+	seq_after = (u64)atomic64_read(&d->snapshot_seq);
+	zero_sos = zero[NSS_REFILL_SRC_SOS];
 
-	posted_total = (u64)atomic64_read(&d->refill_posted[NSS_REFILL_SRC_SOS]) +
-		       (u64)atomic64_read(&d->refill_posted[NSS_REFILL_SRC_N2H]);
-	emit(ctx, "refill_posted_total", posted_total);
-	emit(ctx, "refill_posted_sos",
-	     (u64)atomic64_read(&d->refill_posted[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "refill_posted_n2h",
-	     (u64)atomic64_read(&d->refill_posted[NSS_REFILL_SRC_N2H]));
-	emit(ctx, "refill_full_sos",
-	     (u64)atomic64_read(&d->refill_full[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "refill_full_n2h",
-	     (u64)atomic64_read(&d->refill_full[NSS_REFILL_SRC_N2H]));
-	emit(ctx, "refill_partial_sos",
-	     (u64)atomic64_read(&d->refill_partial[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "refill_partial_n2h",
-	     (u64)atomic64_read(&d->refill_partial[NSS_REFILL_SRC_N2H]));
-	emit(ctx, "refill_zero_sos",
-	     (u64)atomic64_read(&d->refill_zero[NSS_REFILL_SRC_SOS]));
-	emit(ctx, "refill_zero_n2h",
-	     (u64)atomic64_read(&d->refill_zero[NSS_REFILL_SRC_N2H]));
+	emit(ctx, "diag_version", 2);
+	emit(ctx, "snapshot_valid",
+	     seq_before == seq_after && !(seq_before & 1) ? 1 : 0);
+	emit(ctx, "snapshot_seq", seq_before);
+	emit(ctx, "irq_sos", irq_sos);
+	emit(ctx, "sos_polls", sos_polls);
+	emit(ctx, "sos_polls_zero", zero_sos);
+	emit(ctx, "sos_zero_cap", zero_cap[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "sos_zero_ring_full", zero_ring[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "sos_zero_alloc_fail", zero_alloc[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "sos_zero_map_fail", zero_map[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "sos_zero_lent_fail", zero_lent[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "sos_zero_other", zero_other[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_calls_sos", calls[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_calls_n2h", calls[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_posted_total",
+	     posted[NSS_REFILL_SRC_SOS] + posted[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_posted_sos", posted[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_posted_n2h", posted[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_full_sos", full[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_full_n2h", full[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_full_budget_sos", full_budget[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_full_budget_n2h", full_budget[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_full_ring_sos", full_ring[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_full_ring_n2h", full_ring[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_full_other_sos", full_other[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_full_other_n2h", full_other[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_partial_sos", partial[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_partial_n2h", partial[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_partial_ring_sos", partial_ring[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_partial_ring_n2h", partial_ring[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_partial_cap_sos", partial_cap[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_partial_cap_n2h", partial_cap[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_partial_alloc_fail_sos",
+	     partial_alloc[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_partial_alloc_fail_n2h",
+	     partial_alloc[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_partial_map_fail_sos",
+	     partial_map[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_partial_map_fail_n2h",
+	     partial_map[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_partial_lent_fail_sos",
+	     partial_lent[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_partial_lent_fail_n2h",
+	     partial_lent[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_partial_other_sos",
+	     partial_other[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_partial_other_n2h",
+	     partial_other[NSS_REFILL_SRC_N2H]);
+	emit(ctx, "refill_zero_sos", zero[NSS_REFILL_SRC_SOS]);
+	emit(ctx, "refill_zero_n2h", zero[NSS_REFILL_SRC_N2H]);
 	emit(ctx, "refill_fail_alloc_sos",
-	     (u64)atomic64_read(&d->refill_fail_alloc[NSS_REFILL_SRC_SOS]));
+	     zero_alloc[NSS_REFILL_SRC_SOS] + partial_alloc[NSS_REFILL_SRC_SOS]);
 	emit(ctx, "refill_fail_alloc_n2h",
-	     (u64)atomic64_read(&d->refill_fail_alloc[NSS_REFILL_SRC_N2H]));
+	     zero_alloc[NSS_REFILL_SRC_N2H] + partial_alloc[NSS_REFILL_SRC_N2H]);
 	emit(ctx, "refill_fail_map_sos",
-	     (u64)atomic64_read(&d->refill_fail_map[NSS_REFILL_SRC_SOS]));
+	     zero_map[NSS_REFILL_SRC_SOS] + partial_map[NSS_REFILL_SRC_SOS]);
 	emit(ctx, "refill_fail_map_n2h",
-	     (u64)atomic64_read(&d->refill_fail_map[NSS_REFILL_SRC_N2H]));
+	     zero_map[NSS_REFILL_SRC_N2H] + partial_map[NSS_REFILL_SRC_N2H]);
 	emit(ctx, "refill_fail_lent_sos",
-	     (u64)atomic64_read(&d->refill_fail_lent[NSS_REFILL_SRC_SOS]));
+	     zero_lent[NSS_REFILL_SRC_SOS] + partial_lent[NSS_REFILL_SRC_SOS]);
 	emit(ctx, "refill_fail_lent_n2h",
-	     (u64)atomic64_read(&d->refill_fail_lent[NSS_REFILL_SRC_N2H]));
+	     zero_lent[NSS_REFILL_SRC_N2H] + partial_lent[NSS_REFILL_SRC_N2H]);
 }
 
 #endif /* __NSS_DIAG_H */
