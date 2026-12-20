@@ -179,6 +179,7 @@ for marker in "MX4DBG evt=EDMA_" "MX4DBG evt=PPE_" "MX4DBG evt=NAND_" "MX4DBG ev
 	require_marker "$marker" "$VMLINUX"
 done
 require_marker_file nss-wifi-drv.ko "MX4DBG evt=NSS_"
+require_marker_file nss-wifi-drv.ko "MX4DBG evt=NSS_DIAG"
 require_marker_file ath11k.ko "MX4DBG evt=ATH11K_"
 require_marker_file dwc3.ko "MX4DBG evt=USB_"
 require_marker_file xhci-hcd.ko "MX4DBG evt=USB_"
