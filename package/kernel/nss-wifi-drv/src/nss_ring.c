@@ -358,20 +358,22 @@ MODULE_PARM_DESC(log_poll_us, "how often to sample the firmware log ring");
 
 /* Runs from a timer and from whoever is reading, so it is serialised: two
  * appenders racing on the same index would write past the buffer.
+ * Returns false once the shadow is full and cannot take another entry until
+ * nss_log_shadow_start() resets it.
  */
-static void nss_log_shadow_take(struct nss_core *core)
+static bool nss_log_shadow_take(struct nss_core *core)
 {
 	u32 n = core->log_entries;
 	u32 written, first, i;
 
 	if (!core->log || !core->shadow || !n)
-		return;
+		return true;
 
 	guard(spinlock_irqsave)(&core->shadow_lock);
 
 	written = READ_ONCE(core->log->current_entry);
 	if (written == core->shadow_seen)
-		return;
+		return core->shadow_held < NSS_LOG_SHADOW_ENTRIES;
 
 	/* Anything more than a ring behind is already gone. */
 	first = max(core->shadow_seen, written > n ? written - n : 0);
@@ -386,13 +388,17 @@ static void nss_log_shadow_take(struct nss_core *core)
 	}
 
 	core->shadow_seen = written;
+
+	return core->shadow_held < NSS_LOG_SHADOW_ENTRIES;
 }
 
 static enum hrtimer_restart nss_log_shadow_tick(struct hrtimer *t)
 {
 	struct nss_core *core = container_of(t, struct nss_core, shadow_timer);
 
-	nss_log_shadow_take(core);
+	if (!nss_log_shadow_take(core))
+		return HRTIMER_NORESTART;
+
 	hrtimer_forward_now(t, us_to_ktime(nss_log_poll_us));
 
 	return HRTIMER_RESTART;
