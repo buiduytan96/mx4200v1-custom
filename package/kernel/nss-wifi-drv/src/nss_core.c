@@ -1306,6 +1306,16 @@ static int nss_csum_obs_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(nss_csum_obs);
 
+static int nss_csum_diag_show(struct seq_file *s, void *unused)
+{
+	struct nss_core *core = s->private;
+
+	nss_csum_diag_emit(&core->csum_diag, nss_csum_obs_seq_emit, s);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(nss_csum_diag);
+
 static int nss_wifili_show(struct seq_file *s, void *unused)
 {
 	return nss_wifili_start(s);
@@ -1494,6 +1504,7 @@ static int nss_probe(struct platform_device *pdev)
 	struct resource *res;
 	struct dentry *diag_file;
 	struct dentry *csum_obs_file;
+	struct dentry *csum_diag_file;
 	int ret;
 
 	pr_info("MX4DBG evt=NSS_PROBE start\n");
@@ -1504,6 +1515,7 @@ static int nss_probe(struct platform_device *pdev)
 
 	nss_diag_init(&core->diag);
 	nss_csum_obs_init(&core->csum_obs);
+	nss_csum_diag_init(&core->csum_diag);
 	core->dev = dev;
 	core->soc = of_machine_is_compatible("qcom,ipq6018") ? &nss_ipq6018 :
 							       &nss_ipq8074;
@@ -1648,6 +1660,13 @@ static int nss_probe(struct platform_device *pdev)
 		pr_info("MX4DBG evt=NSS_CSUM_OBS result=ok file=n2h_csum\n");
 	else
 		pr_info("MX4DBG evt=NSS_CSUM_OBS result=fail file=n2h_csum\n");
+	csum_diag_file = debugfs_create_file("n2h_csum_check", 0400,
+					     core->debugfs, core,
+					     &nss_csum_diag_fops);
+	if (!IS_ERR_OR_NULL(csum_diag_file))
+		pr_info("MX4DBG evt=NSS_CSUM_CHECK result=ok file=n2h_csum_check\n");
+	else
+		pr_info("MX4DBG evt=NSS_CSUM_CHECK result=fail file=n2h_csum_check\n");
 	pr_info("MX4DBG evt=NSS_PROBE result=ok\n");
 	return 0;
 }

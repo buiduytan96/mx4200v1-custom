@@ -14,16 +14,28 @@
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
+#include <linux/if_ether.h>
+#include <linux/if_vlan.h>
+#include <linux/in.h>
+#include <linux/in6.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
 #include <linux/seq_file.h>
+#include <linux/tcp.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
+#include <net/checksum.h>
+#include <net/ip.h>
+#include <net/ip6_checksum.h>
 
 #include "nss_fw.h"
 #include "nss_diag.h"
 #include "nss_csum_obs.h"
+#include "nss_csum_diag.h"
 
 /* Ring geometry. The index page always describes 16 host-to-firmware and 15
  * firmware-to-host slots whatever the SoC populates, so the arrays are sized
@@ -453,6 +465,9 @@ struct nss_core {
 
 	/* Observer-only N2H checksum flags, per data queue cacheline. */
 	struct nss_csum_obs csum_obs;
+
+	/* Debug-only flag-vs-software TCP checksum diagnostic. */
+	struct nss_csum_diag csum_diag;
 
 	/* Every buffer lent to the firmware, so that halting the core can
 	 * take them back. The descriptor that lent one cannot be used for

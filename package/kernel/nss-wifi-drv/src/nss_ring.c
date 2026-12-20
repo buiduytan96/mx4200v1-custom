@@ -117,7 +117,8 @@ static void nss_ext_take(struct nss_core *core, const struct n2h_descriptor *des
 static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
 			  const struct n2h_descriptor *desc,
 			  struct sk_buff *skb,
-			  struct nss_csum_obs_batch *csum_obs, int csum_qid)
+			  struct nss_csum_obs_batch *csum_obs,
+			  struct nss_csum_diag_batch *csum_diag, int csum_qid)
 {
 	u32 end = (u32)desc->payload_offs + desc->payload_len;
 	struct net_device *dev;
@@ -149,6 +150,8 @@ static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
 	dev_sw_netstats_rx_add(dev, desc->payload_len);
 	if (csum_obs && csum_qid >= 0)
 		nss_csum_obs_note(csum_obs, desc->bit_flags);
+	if (csum_diag && csum_qid >= 0)
+		nss_csum_diag_check(csum_diag, skb, desc->bit_flags);
 	napi_gro_receive(napi, skb);
 
 	return true;
@@ -723,6 +726,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	struct nss_n2h_ring *ring;
 	struct nss_if_mem_map *map;
 	struct nss_csum_obs_batch csum_obs = { 0 };
+	struct nss_csum_diag_batch csum_diag = { 0 };
 	u32 nss_index, count;
 	int done = 0;
 	int qid, csum_qid;
@@ -735,6 +739,9 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	else
 		qid = ctx->cause - NSS_CAUSE_DATA_QUEUE_0 + 1;
 	csum_qid = qid - 1;
+	if (csum_qid >= 0)
+		nss_csum_diag_poll_start(&core->csum_diag, csum_qid,
+					 &csum_diag);
 
 	ring = &core->n2h[qid];
 	map = core->if_map;
@@ -818,7 +825,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 				if (nss_redir_recv(core, desc, skb) ||
 				    nss_mesh_recv(core, napi, desc, skb) ||
 				    nss_data_recv(core, napi, desc, skb,
-						  &csum_obs, csum_qid))
+						  &csum_obs, &csum_diag,
+						  csum_qid))
 					goto next;
 				dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma,
 						 NSS_EMPTY_BUFFER_ALLOC,
@@ -834,8 +842,10 @@ next:
 		done++;
 	}
 
-	if (csum_qid >= 0)
+	if (csum_qid >= 0) {
 		nss_csum_obs_flush(&core->csum_obs, csum_qid, &csum_obs);
+		nss_csum_diag_flush(&core->csum_diag, csum_qid, &csum_diag);
+	}
 
 	if (done)
 		WRITE_ONCE(map->n2h_hlos_index[qid], ring->hlos_index);
@@ -924,6 +934,7 @@ int nss_rings_start(struct nss_core *core)
 
 	nss_diag_reset(&core->diag);
 	nss_csum_obs_reset(&core->csum_obs);
+	nss_csum_diag_reset(&core->csum_diag);
 	core->ndev = alloc_netdev_dummy(0);
 	if (!core->ndev)
 		return -ENOMEM;

@@ -1,0 +1,377 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __NSS_CSUM_DIAG_H
+#define __NSS_CSUM_DIAG_H
+
+#ifndef NSS_N2H_FLAG_IPV4_IP_CHECKSUM_VALID
+#define NSS_N2H_FLAG_IPV4_IP_CHECKSUM_VALID	0x0001
+#endif
+#ifndef NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID
+#define NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID	0x0002
+#endif
+
+/* Not all kernels define these extension-header protocol numbers. */
+#define NSS_CSUM_DIAG_IPPROTO_HIP	139
+#define NSS_CSUM_DIAG_IPPROTO_SHIM6	140
+
+#define NSS_CSUM_DIAG_QUEUES	4
+#define NSS_CSUM_DIAG_SAMPLE_MASK	63
+#define NSS_CSUM_DIAG_NEVER_SAMPLE	(NSS_CSUM_DIAG_SAMPLE_MASK + 1)
+
+#define NSS_CSUM_DIAG_VERDICT_NO_SAMPLE	0
+#define NSS_CSUM_DIAG_VERDICT_MATCH	1
+#define NSS_CSUM_DIAG_VERDICT_MISMATCH	2
+
+/* Diagnostic-only counters. Every packet reaching the pre-GRO hook is
+ * classified fail-closed; only one eligible packet per NAPI poll (pseudo-
+ * randomly chosen) has its software TCP checksum computed.
+ */
+enum nss_csum_diag_counter {
+	NSS_CSUM_DIAG_V4_ELIGIBLE = 0,
+	NSS_CSUM_DIAG_V6_ELIGIBLE,
+	NSS_CSUM_DIAG_V4_MATCH,
+	NSS_CSUM_DIAG_V4_SET_SW_BAD,
+	NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD,
+	NSS_CSUM_DIAG_V6_MATCH,
+	NSS_CSUM_DIAG_V6_SET_SW_BAD,
+	NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD,
+	NSS_CSUM_DIAG_SKIP_NONLINEAR,
+	NSS_CSUM_DIAG_SKIP_CSUM_STATE,
+	NSS_CSUM_DIAG_SKIP_VLAN_TUNNEL,
+	NSS_CSUM_DIAG_SKIP_PROTOCOL,
+	NSS_CSUM_DIAG_SKIP_SHORT,
+	NSS_CSUM_DIAG_SKIP_IP_OPTIONS,
+	NSS_CSUM_DIAG_SKIP_FRAGMENT,
+	NSS_CSUM_DIAG_SKIP_LENGTH,
+	NSS_CSUM_DIAG_COUNTERS
+};
+
+struct nss_csum_diag_batch {
+	u64 count[NSS_CSUM_DIAG_COUNTERS];
+	u32 sample_at;
+	u32 eligible_seen;
+};
+
+struct nss_csum_diag_queue {
+	u64 count[NSS_CSUM_DIAG_COUNTERS];
+	u32 sample_state;
+	u32 pad32;
+	u64 pad[7];
+} __aligned(64);
+
+struct nss_csum_diag {
+	struct nss_csum_diag_queue q[NSS_CSUM_DIAG_QUEUES];
+} __aligned(64);
+
+struct nss_csum_diag_snapshot {
+	u64 q[NSS_CSUM_DIAG_QUEUES][NSS_CSUM_DIAG_COUNTERS];
+};
+
+typedef void (*nss_csum_diag_emit_fn)(void *ctx, const char *key, u64 value);
+
+static const char *const nss_csum_diag_field_keys[NSS_CSUM_DIAG_COUNTERS] = {
+	"eligible_v4", "eligible_v6", "match_v4", "set_sw_bad_v4",
+	"clear_sw_good_v4", "match_v6", "set_sw_bad_v6",
+	"clear_sw_good_v6", "skip_nonlinear", "skip_csum_state",
+	"skip_vlan_tunnel", "skip_protocol", "skip_short",
+	"skip_ip_options", "skip_fragment", "skip_length",
+};
+
+static inline void nss_csum_diag_reset(struct nss_csum_diag *diag)
+{
+	unsigned int q, c;
+
+	for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++) {
+		u32 seed = (u32)jiffies + 0x9e3779b9u * (q + 1);
+
+		if (!seed)
+			seed = 0x85ebca6bu + q;
+		for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++)
+			WRITE_ONCE(diag->q[q].count[c], 0);
+		WRITE_ONCE(diag->q[q].sample_state, seed);
+	}
+}
+
+static inline void nss_csum_diag_init(struct nss_csum_diag *diag)
+{
+	nss_csum_diag_reset(diag);
+}
+
+/* One xorshift32 step per poll; sampling position varies pseudo-randomly
+ * 0..63 across polls and queues instead of a fixed packet index.
+ */
+static inline void nss_csum_diag_poll_start(const struct nss_csum_diag *diag,
+					    int queue,
+					    struct nss_csum_diag_batch *batch)
+{
+	unsigned int c;
+
+	for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++)
+		batch->count[c] = 0;
+	batch->eligible_seen = 0;
+	batch->sample_at = NSS_CSUM_DIAG_NEVER_SAMPLE;
+	if (queue < 0 || queue >= NSS_CSUM_DIAG_QUEUES)
+		return;
+
+	/* Reset is cold and before IRQs; debugfs never reads sample_state. */
+	{
+		struct nss_csum_diag_queue *q = (struct nss_csum_diag_queue *)
+						 &diag->q[queue];
+		u32 state = READ_ONCE(q->sample_state);
+
+		state ^= state << 13;
+		state ^= state >> 17;
+		state ^= state << 5;
+		if (!state)
+			state = 0x9e3779b9u;
+		WRITE_ONCE(q->sample_state, state);
+		batch->sample_at = state & NSS_CSUM_DIAG_SAMPLE_MASK;
+	}
+}
+
+static inline void nss_csum_diag_flush(struct nss_csum_diag *diag, int queue,
+				       const struct nss_csum_diag_batch *batch)
+{
+	unsigned int c;
+
+	if (queue < 0 || queue >= NSS_CSUM_DIAG_QUEUES)
+		return;
+
+	for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++) {
+		u64 val;
+
+		if (!batch->count[c])
+			continue;
+		val = READ_ONCE(diag->q[queue].count[c]);
+		WRITE_ONCE(diag->q[queue].count[c], val + batch->count[c]);
+	}
+}
+
+static inline void nss_csum_diag_read(const struct nss_csum_diag *diag,
+				      struct nss_csum_diag_snapshot *snap)
+{
+	unsigned int q, c;
+
+	for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++)
+		for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++)
+			snap->q[q][c] = READ_ONCE(diag->q[q].count[c]);
+}
+
+static inline bool nss_csum_diag_ipv6_ext(u8 nexthdr)
+{
+	switch (nexthdr) {
+	case IPPROTO_HOPOPTS:
+	case IPPROTO_ROUTING:
+	case IPPROTO_ESP:
+	case IPPROTO_AH:
+	case IPPROTO_DSTOPTS:
+	case IPPROTO_MH:
+	case NSS_CSUM_DIAG_IPPROTO_HIP:
+	case NSS_CSUM_DIAG_IPPROTO_SHIM6:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Passive pre-GRO hook. Reads headers/checksum only for an eligible sampled
+ * TCP packet; never mutates skb, its data, ip_summed or checksum state.
+ */
+static inline void nss_csum_diag_check(struct nss_csum_diag_batch *batch,
+				       const struct sk_buff *skb, u16 flags)
+{
+	const struct iphdr *iph;
+	const struct ipv6hdr *ip6;
+	const struct tcphdr *th;
+	unsigned int l4_off, l4_len;
+	bool v4;
+	u32 tot;
+
+	if (!batch || !skb)
+		return;
+	if (skb_is_nonlinear(skb)) {
+		batch->count[NSS_CSUM_DIAG_SKIP_NONLINEAR]++;
+		return;
+	}
+	if (skb->ip_summed != CHECKSUM_NONE) {
+		batch->count[NSS_CSUM_DIAG_SKIP_CSUM_STATE]++;
+		return;
+	}
+	if (skb_vlan_tag_present(skb) || skb->encapsulation ||
+	    skb->protocol == htons(ETH_P_8021Q) ||
+	    skb->protocol == htons(ETH_P_8021AD)) {
+		batch->count[NSS_CSUM_DIAG_SKIP_VLAN_TUNNEL]++;
+		return;
+	}
+	if (skb->protocol == htons(ETH_P_IP)) {
+		v4 = true;
+		if (!skb->data || skb->len < sizeof(struct iphdr)) {
+			batch->count[NSS_CSUM_DIAG_SKIP_SHORT]++;
+			return;
+		}
+		iph = (const struct iphdr *)skb->data;
+		if (iph->version != 4) {
+			batch->count[NSS_CSUM_DIAG_SKIP_PROTOCOL]++;
+			return;
+		}
+		if (iph->ihl < 5) {
+			batch->count[NSS_CSUM_DIAG_SKIP_SHORT]++;
+			return;
+		}
+		if (iph->ihl > 5) {
+			batch->count[NSS_CSUM_DIAG_SKIP_IP_OPTIONS]++;
+			return;
+		}
+		if (ip_is_fragment(iph)) {
+			batch->count[NSS_CSUM_DIAG_SKIP_FRAGMENT]++;
+			return;
+		}
+		if (iph->protocol != IPPROTO_TCP) {
+			batch->count[NSS_CSUM_DIAG_SKIP_PROTOCOL]++;
+			return;
+		}
+		l4_off = (unsigned int)iph->ihl * 4;
+		tot = ntohs(iph->tot_len);
+		if (tot < l4_off + sizeof(struct tcphdr)) {
+			batch->count[NSS_CSUM_DIAG_SKIP_SHORT]++;
+			return;
+		}
+		if (tot != skb->len) {
+			batch->count[NSS_CSUM_DIAG_SKIP_LENGTH]++;
+			return;
+		}
+		l4_len = tot - l4_off;
+	} else if (skb->protocol == htons(ETH_P_IPV6)) {
+		u32 plen;
+
+		v4 = false;
+		if (!skb->data || skb->len < sizeof(struct ipv6hdr)) {
+			batch->count[NSS_CSUM_DIAG_SKIP_SHORT]++;
+			return;
+		}
+		ip6 = (const struct ipv6hdr *)skb->data;
+		if (ip6->version != 6) {
+			batch->count[NSS_CSUM_DIAG_SKIP_PROTOCOL]++;
+			return;
+		}
+		if (ip6->nexthdr == IPPROTO_FRAGMENT) {
+			batch->count[NSS_CSUM_DIAG_SKIP_FRAGMENT]++;
+			return;
+		}
+		if (nss_csum_diag_ipv6_ext(ip6->nexthdr)) {
+			batch->count[NSS_CSUM_DIAG_SKIP_IP_OPTIONS]++;
+			return;
+		}
+		if (ip6->nexthdr != IPPROTO_TCP) {
+			batch->count[NSS_CSUM_DIAG_SKIP_PROTOCOL]++;
+			return;
+		}
+		l4_off = sizeof(struct ipv6hdr);
+		plen = ntohs(ip6->payload_len);
+		if (plen < sizeof(struct tcphdr)) {
+			batch->count[NSS_CSUM_DIAG_SKIP_SHORT]++;
+			return;
+		}
+		if (plen + l4_off != skb->len) {
+			batch->count[NSS_CSUM_DIAG_SKIP_LENGTH]++;
+			return;
+		}
+		l4_len = plen;
+	} else {
+		batch->count[NSS_CSUM_DIAG_SKIP_PROTOCOL]++;
+		return;
+	}
+
+	th = (const struct tcphdr *)(skb->data + l4_off);
+	if (th->doff < 5 || (u32)th->doff * 4 > l4_len) {
+		batch->count[NSS_CSUM_DIAG_SKIP_SHORT]++;
+		return;
+	}
+
+	batch->count[v4 ? NSS_CSUM_DIAG_V4_ELIGIBLE :
+			    NSS_CSUM_DIAG_V6_ELIGIBLE]++;
+	if (batch->eligible_seen == batch->sample_at) {
+		__wsum wsum = skb_checksum(skb, (int)l4_off, (int)l4_len, 0);
+		__sum16 sum;
+		bool flag_set = (flags &
+				 NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID) != 0;
+		bool sw_good;
+
+		if (v4) {
+			__wsum pseudo = csum_tcpudp_nofold(
+				iph->saddr, iph->daddr, l4_len,
+				IPPROTO_TCP, 0);
+
+			sum = csum_fold(csum_add(pseudo, wsum));
+		} else {
+			__sum16 magic = csum_ipv6_magic(
+				&ip6->saddr, &ip6->daddr, l4_len,
+				IPPROTO_TCP, 0);
+			__wsum pseudo = ~csum_unfold(magic);
+
+			sum = csum_fold(csum_add(pseudo, wsum));
+		}
+		sw_good = (sum == 0);
+		if (flag_set == sw_good) {
+			batch->count[v4 ? NSS_CSUM_DIAG_V4_MATCH :
+					    NSS_CSUM_DIAG_V6_MATCH]++;
+		} else if (flag_set) {
+			batch->count[v4 ? NSS_CSUM_DIAG_V4_SET_SW_BAD :
+					    NSS_CSUM_DIAG_V6_SET_SW_BAD]++;
+		} else {
+			batch->count[v4 ? NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD :
+					    NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD]++;
+		}
+	}
+	batch->eligible_seen++;
+}
+
+static inline void nss_csum_diag_emit(const struct nss_csum_diag *diag,
+				      nss_csum_diag_emit_fn emit, void *ctx)
+{
+	struct nss_csum_diag_snapshot snap;
+	u64 sum[NSS_CSUM_DIAG_COUNTERS] = { 0 };
+	u64 samples_v4, samples_v6, samples, matches, mismatches;
+	u64 fp, fn;
+	unsigned int q, c;
+
+	nss_csum_diag_read(diag, &snap);
+	emit(ctx, "csum_check_version", 1);
+	for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++) {
+		emit(ctx, "queue", q);
+		for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++) {
+			emit(ctx, nss_csum_diag_field_keys[c], snap.q[q][c]);
+			sum[c] += snap.q[q][c];
+		}
+	}
+	emit(ctx, "totals", 1);
+	for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++)
+		emit(ctx, nss_csum_diag_field_keys[c], sum[c]);
+
+	samples_v4 = sum[NSS_CSUM_DIAG_V4_MATCH] +
+		     sum[NSS_CSUM_DIAG_V4_SET_SW_BAD] +
+		     sum[NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD];
+	samples_v6 = sum[NSS_CSUM_DIAG_V6_MATCH] +
+		     sum[NSS_CSUM_DIAG_V6_SET_SW_BAD] +
+		     sum[NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD];
+	samples = samples_v4 + samples_v6;
+	matches = sum[NSS_CSUM_DIAG_V4_MATCH] +
+		  sum[NSS_CSUM_DIAG_V6_MATCH];
+	fp = sum[NSS_CSUM_DIAG_V4_SET_SW_BAD] +
+	     sum[NSS_CSUM_DIAG_V6_SET_SW_BAD];
+	fn = sum[NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD] +
+	     sum[NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD];
+	mismatches = fp + fn;
+	emit(ctx, "sampled_v4", samples_v4);
+	emit(ctx, "sampled_v6", samples_v6);
+	emit(ctx, "sampled_total", samples);
+	emit(ctx, "matched_total", matches);
+	emit(ctx, "mismatched_total", mismatches);
+	emit(ctx, "false_positive_total", fp);
+	emit(ctx, "false_negative_total", fn);
+	emit(ctx, "verdict", samples == 0 ?
+	     NSS_CSUM_DIAG_VERDICT_NO_SAMPLE :
+	     (mismatches ? NSS_CSUM_DIAG_VERDICT_MISMATCH :
+			   NSS_CSUM_DIAG_VERDICT_MATCH));
+}
+
+#endif /* __NSS_CSUM_DIAG_H */
