@@ -52,6 +52,14 @@ static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 #include "nss_diag.h"
 #include "nss_csum_obs.h"
 
+struct nss_csum_diag { int dummy; };
+static int csum_diag_reset_calls;
+static inline void nss_csum_diag_reset(struct nss_csum_diag *d)
+{
+	(void)d;
+	csum_diag_reset_calls++;
+}
+
 #define NSS_RING_ENTRIES 128
 #define NSS_RING_USABLE_ENTRIES (NSS_RING_ENTRIES - 1)
 #define NSS_RING_STRIDE_ENTRIES (NSS_RING_ENTRIES + 2)
@@ -131,6 +139,7 @@ struct nss_irq_ctx {
 struct nss_core {
 	struct nss_diag diag;
 	struct nss_csum_obs csum_obs;
+	struct nss_csum_diag csum_diag;
 	struct nss_h2n_ring h2n[NSS_H2N_RINGS];
 	struct nss_if_mem_map *if_map;
 	u32 pool_size;
@@ -144,6 +153,7 @@ struct nss_core {
 static int disable_irq_calls, napi_schedule_calls, request_irq_calls;
 static int first_request_seq = -1, first_request_posted = -1;
 static int first_request_csum = -1;
+static int first_request_diag_reset = -1;
 static int netdev_dummy;
 static int nss_poll_sos(struct napi_struct *napi, int budget);
 typedef int (*nss_poll_t)(struct napi_struct *napi, int budget);
@@ -200,6 +210,7 @@ static inline int request_irq(unsigned int irq,
 		first_request_seq = (int)atomic64_read(&ctx->core->diag.snapshot_seq);
 		first_request_posted = (int)atomic64_read(
 			&ctx->core->diag.refill_posted[NSS_REFILL_SRC_SOS]);
+		first_request_diag_reset = csum_diag_reset_calls;
 		first_request_csum = (int)(ctx->core->csum_obs.q[0].count[0] +
 					   ctx->core->csum_obs.q[0].count[1] +
 					   ctx->core->csum_obs.q[0].count[2] +
@@ -267,6 +278,8 @@ static void reset_stubs(void)
 	doorbell_calls = printk_calls = skb_used = 0;
 	disable_irq_calls = napi_schedule_calls = request_irq_calls = 0;
 	first_request_seq = first_request_posted = first_request_csum = -1;
+	first_request_diag_reset = -1;
+	csum_diag_reset_calls = 0;
 	fail_alloc_at = fail_map_at = fail_lent_at = -1;
 	next_dma = 0x1000;
 }
@@ -800,6 +813,8 @@ static void case_isr_and_reset_wiring(void)
 		   first_request_posted, 0);
 	expect_int("reset-wiring", "first request csum reset",
 		   first_request_csum, 0);
+	expect_int("reset-wiring", "first request diag reset",
+		   first_request_diag_reset, 1);
 	expect_int("reset-wiring", "post-start csum count",
 		   core.csum_obs.q[0].count[2], 0);
 	render(&core, &c);

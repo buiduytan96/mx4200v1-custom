@@ -3,7 +3,7 @@
 import sys
 
 
-FLUSH = "\tif (csum_qid >= 0)\n\t\tnss_csum_obs_flush(&core->csum_obs, csum_qid, &csum_obs);\n\n"
+FLUSH = "\tif (csum_qid >= 0) {\n\t\tnss_csum_obs_flush(&core->csum_obs, csum_qid, &csum_obs);\n\t\tnss_csum_diag_flush(&core->csum_diag, csum_qid, &csum_diag);\n\t}\n\n"
 
 REARM = "\tif (done < budget) {\n\t\tnapi_complete(napi);\n\t\tenable_irq(ctx->irq);\n\t}\n"
 

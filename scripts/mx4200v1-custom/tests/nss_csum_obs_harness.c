@@ -41,6 +41,20 @@ static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 
 #include "nss_csum_obs.h"
 
+/* Stubs for the newer checksum diagnostic; this harness isolates observer flags. */
+struct nss_csum_diag { int dummy; };
+struct nss_csum_diag_batch { int dummy; };
+static inline void nss_csum_diag_reset(struct nss_csum_diag *d) { (void)d; }
+static inline void nss_csum_diag_poll_start(const struct nss_csum_diag *d,
+					    int q, struct nss_csum_diag_batch *b)
+{ (void)d; (void)q; (void)b; }
+static inline void nss_csum_diag_flush(struct nss_csum_diag *d, int q,
+				       const struct nss_csum_diag_batch *b)
+{ (void)d; (void)q; (void)b; }
+static inline void nss_csum_diag_check(struct nss_csum_diag_batch *b,
+				       const void *skb, u16 flags)
+{ (void)b; (void)skb; (void)flags; }
+
 #define NSS_RING_ENTRIES 128
 #define NSS_N2H_RINGS 5
 #define NSS_N2H_RING_EMPTY_BUF 0
@@ -128,6 +142,7 @@ struct nss_irq_ctx {
 };
 struct nss_core {
 	struct nss_csum_obs csum_obs;
+	struct nss_csum_diag csum_diag;
 	struct nss_if_mem_map *if_map;
 	struct nss_n2h_ring n2h[NSS_N2H_RINGS];
 	u64 rx_type[8];
@@ -425,7 +440,7 @@ static void case_direct_data_recv(void)
 		desc.buffer_type = type;
 		desc.bit_flags = 0x0003;
 		skb.ip_summed = CHECKSUM_NONE;
-		if (nss_data_recv(&core, NULL, &desc, &skb, &batch, 0))
+		if (nss_data_recv(&core, NULL, &desc, &skb, &batch, NULL, 0))
 			fail("non-data", "non-data buffer accepted");
 	}
 	expect_int("non-data", "gro calls", gro_calls, 0);
@@ -435,27 +450,27 @@ static void case_direct_data_recv(void)
 	/* Rejected packet descriptors do not count. */
 	desc.buffer_type = NSS_N2H_BUFFER_PACKET;
 	desc.interface_num = NSS_INTERFACE_MAX;
-	if (nss_data_recv(&core, NULL, &desc, &skb, &batch, 0))
+	if (nss_data_recv(&core, NULL, &desc, &skb, &batch, NULL, 0))
 		fail("reject-if", "out-of-range interface accepted");
 	desc.interface_num = 3;
 	core.iface[3] = NULL;
-	if (nss_data_recv(&core, NULL, &desc, &skb, &batch, 0))
+	if (nss_data_recv(&core, NULL, &desc, &skb, &batch, NULL, 0))
 		fail("reject-if", "NULL interface accepted");
 	core.iface[3] = &test_netdev[3];
 	desc.payload_offs = NSS_EMPTY_BUFFER_ALLOC - 32;
 	desc.payload_len = 64;
-	if (nss_data_recv(&core, NULL, &desc, &skb, &batch, 0))
+	if (nss_data_recv(&core, NULL, &desc, &skb, &batch, NULL, 0))
 		fail("reject-end", "end bound not enforced");
 	desc.payload_offs = 0;
 	desc.payload_len = ETH_HLEN - 1;
-	if (nss_data_recv(&core, NULL, &desc, &skb, &batch, 0))
+	if (nss_data_recv(&core, NULL, &desc, &skb, &batch, NULL, 0))
 		fail("reject-len", "short frame accepted");
 	expect_int("reject", "gro calls", gro_calls, 0);
 
 	/* A consumed wifili frame does not reach GRO, so it is not counted. */
 	desc.payload_len = 64;
 	wifili_take = 1;
-	if (!nss_data_recv(&core, NULL, &desc, &skb, &batch, 0))
+	if (!nss_data_recv(&core, NULL, &desc, &skb, &batch, NULL, 0))
 		fail("wifili", "wifili return lost");
 	expect_int("wifili", "gro calls", gro_calls, 0);
 	for (c = 0; c < NSS_CSUM_OBS_CLASSES; c++)
@@ -478,7 +493,7 @@ static void case_direct_data_recv(void)
 			skb.ip_summed = c == 6 ? CHECKSUM_COMPLETE :
 						 CHECKSUM_NONE;
 			if (!nss_data_recv(&core, NULL, &desc, &skb,
-					   &batch, 0))
+					   &batch, NULL, 0))
 				fail("valid", "valid descriptor rejected");
 			expect_int("valid", "gro increment",
 				   gro_calls - before, 1);
@@ -495,13 +510,13 @@ static void case_direct_data_recv(void)
 
 	/* obsq < 0 (non-data N2H queue) is not counted. */
 	memset(&batch, 0, sizeof(batch));
-	if (!nss_data_recv(&core, NULL, &desc, &skb, &batch, -1))
+	if (!nss_data_recv(&core, NULL, &desc, &skb, &batch, NULL, -1))
 		fail("no-queue", "packet rejected only for queue scope");
 	expect_int("no-queue", "batch total", batch.count[0] +
 		   batch.count[1] + batch.count[2] + batch.count[3], 0);
 
 	/* A NULL accumulator is tolerated by the observer hook. */
-	if (!nss_data_recv(&core, NULL, &desc, &skb, NULL, 0))
+	if (!nss_data_recv(&core, NULL, &desc, &skb, NULL, NULL, 0))
 		fail("null-batch", "NULL batch rejected packet");
 }
 
