@@ -1,6 +1,7 @@
 /* Offline unit test for the shared NSS diagnostic counter logic (schema v2). */
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,10 @@ static inline void atomic64_add(long long i, atomic64_t *v)
 #ifndef __aligned
 #define __aligned(x) __attribute__((aligned(x)))
 #endif
+#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define WRITE_ONCE(x, v) do { \
+	__atomic_store_n(&(x), (v), __ATOMIC_RELAXED); \
+} while (0)
 #define smp_wmb() do { } while (0)
 #define smp_rmb() do { } while (0)
 
@@ -38,6 +43,47 @@ _Static_assert(sizeof(struct nss_diag) % 64 == 0,
 	       "struct nss_diag must pad to a full cacheline");
 _Static_assert(_Alignof(struct nss_diag) >= 64,
 	       "struct nss_diag must be aligned to 64 bytes");
+
+#define DIAG_ASSERT_U64(field) \
+	_Static_assert(__builtin_types_compatible_p( \
+		__typeof__(((struct nss_diag *)0)->field[0]), u64), \
+		#field " must be u64")
+#define DIAG_ASSERT_ATOMIC64(field) \
+	_Static_assert(__builtin_types_compatible_p( \
+		__typeof__(((struct nss_diag *)0)->field), atomic64_t), \
+		#field " must stay atomic64_t")
+DIAG_ASSERT_U64(refill_posted);
+DIAG_ASSERT_U64(full_budget);
+DIAG_ASSERT_U64(full_ring);
+DIAG_ASSERT_U64(full_other);
+DIAG_ASSERT_U64(partial_ring);
+DIAG_ASSERT_U64(partial_cap);
+DIAG_ASSERT_U64(partial_alloc);
+DIAG_ASSERT_U64(partial_map);
+DIAG_ASSERT_U64(partial_lent);
+DIAG_ASSERT_U64(partial_other);
+DIAG_ASSERT_U64(zero_cap);
+DIAG_ASSERT_U64(zero_ring);
+DIAG_ASSERT_U64(zero_alloc);
+DIAG_ASSERT_U64(zero_map);
+DIAG_ASSERT_U64(zero_lent);
+DIAG_ASSERT_U64(zero_other);
+DIAG_ASSERT_ATOMIC64(snapshot_seq);
+DIAG_ASSERT_ATOMIC64(irq_sos);
+DIAG_ASSERT_ATOMIC64(sos_polls);
+
+/* One shared ring lock, same mutual exclusion as core->h2n[0].lock. */
+static pthread_mutex_t ring_lock = PTHREAD_MUTEX_INITIALIZER;
+static void ring_lock_acquire(void)
+{
+	if (pthread_mutex_lock(&ring_lock) != 0)
+		exit(2);
+}
+static void ring_lock_release(void)
+{
+	if (pthread_mutex_unlock(&ring_lock) != 0)
+		exit(2);
+}
 
 #define CAP 16384
 #define RING_CAP 127
@@ -169,7 +215,9 @@ static void fresh(struct nss_diag *d)
 static void call(struct nss_diag *d, enum nss_refill_src src,
 		 int budget, int filled, enum nss_refill_stop stop)
 {
+	ring_lock_acquire();
 	nss_diag_refill_done(d, src, budget, filled, stop, RING_CAP);
+	ring_lock_release();
 }
 
 struct thread_arg { struct nss_diag *d; int iters; };
@@ -184,6 +232,43 @@ static void *worker(void *arg)
 		nss_diag_sos_poll_done(a->d, 127);
 		nss_diag_note_irq_sos(a->d);
 	}
+	return NULL;
+}
+
+struct reader_arg {
+	struct nss_diag *d;
+	int *started;
+	int *stop;
+	u64 final_calls;
+	int snapshots;
+	int in_flight;
+	int errors;
+};
+static void *reader_worker(void *arg)
+{
+	struct reader_arg *a = arg;
+	struct capture c;
+	u64 prev_calls = 0, prev_posted = 0;
+
+	__atomic_store_n(a->started, 1, __ATOMIC_RELEASE);
+	do {
+		u64 version, valid, calls, posted;
+
+		render(a->d, &c);
+		if (!get_val(&c, "diag_version", &version) || version != 2 ||
+		    !get_val(&c, "snapshot_valid", &valid) || valid != 1 ||
+		    !get_val(&c, "refill_calls_sos", &calls) ||
+		    !get_val(&c, "refill_posted_sos", &posted) ||
+		    calls < prev_calls || posted < prev_posted) {
+			a->errors++;
+			break;
+		}
+		prev_calls = calls;
+		prev_posted = posted;
+		if (calls > 0 && calls < a->final_calls)
+			a->in_flight++;
+		a->snapshots++;
+	} while (!__atomic_load_n(a->stop, __ATOMIC_ACQUIRE));
 	return NULL;
 }
 
@@ -215,6 +300,12 @@ static void case_reset_read_schema(void)
 	render(&d, &b);
 	if (a.len != b.len || memcmp(a.buf, b.buf, a.len) != 0)
 		fail("no-reset", "second read changed counters");
+	call(&d, NSS_REFILL_SRC_SOS, 3, 2, NSS_REFILL_STOP_BUDGET);
+	render(&d, &a);
+	check_schema(&a, "fresh-read");
+	expect_val(&a, "fresh-read", "snapshot_valid", 1);
+	expect_val(&a, "fresh-read", "refill_calls_sos", 2);
+	expect_val(&a, "fresh-read", "refill_posted_sos", 5);
 	nss_diag_reset(&d);
 	render(&d, &a);
 	expect_zero_all(&a, "reset2");
@@ -373,9 +464,8 @@ static void case_large_and_concurrency(void)
 
 	fresh(&d);
 	for (int i = 0; i < 3; i++)
-		nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, INT_MAX,
-				     INT_MAX, NSS_REFILL_STOP_BUDGET,
-				     INT_MAX);
+		call(&d, NSS_REFILL_SRC_SOS, INT_MAX, INT_MAX,
+		     NSS_REFILL_STOP_BUDGET);
 	render(&d, &c);
 	check_schema(&c, "large");
 	expect_val(&c, "large", "refill_calls_sos", 3);
@@ -387,13 +477,40 @@ static void case_large_and_concurrency(void)
 		fail("large", "test value is not beyond 32 bits");
 
 	fresh(&d);
-	for (int i = 0; i < 4; i++)
-		if (pthread_create(&th[i], NULL, worker, &arg) != 0) {
-			fail("concurrency", "pthread_create failed");
+	{
+		int reader_started = 0, reader_stop = 0;
+		struct reader_arg rd = {
+			.d = &d,
+			.started = &reader_started,
+			.stop = &reader_stop,
+			.final_calls = calls,
+		};
+		pthread_t rth;
+
+		if (pthread_create(&rth, NULL, reader_worker, &rd) != 0) {
+			fail("concurrency", "reader pthread_create failed");
 			return;
 		}
-	for (int i = 0; i < 4; i++)
-		pthread_join(th[i], NULL);
+		while (!__atomic_load_n(&reader_started, __ATOMIC_ACQUIRE))
+			sched_yield();
+		for (int i = 0; i < 4; i++)
+			if (pthread_create(&th[i], NULL, worker, &arg) != 0) {
+				fail("concurrency", "pthread_create failed");
+				return;
+			}
+		for (int i = 0; i < 4; i++)
+			pthread_join(th[i], NULL);
+		__atomic_store_n(&reader_stop, 1, __ATOMIC_RELEASE);
+		pthread_join(rth, NULL);
+		if (rd.errors != 0 || rd.snapshots <= 0) {
+			char msg[96];
+
+			snprintf(msg, sizeof(msg),
+				 "reader errors=%d snapshots=%d in_flight=%d",
+				 rd.errors, rd.snapshots, rd.in_flight);
+			fail("concurrency-reader", msg);
+		}
+	}
 	render(&d, &c);
 	check_schema(&c, "concurrency");
 	expect_val(&c, "concurrency", "refill_calls_sos", calls);
@@ -419,6 +536,6 @@ int main(void)
 		fprintf(stderr, "NSS-DIAG UNIT FAILED: %d failure(s)\n", failures);
 		return 1;
 	}
-	printf("NSS-DIAG UNIT OK: schema v2 target min(budget,127) full budget/ring/other, partial/zero reasons, fails, sources, large 64-bit, concurrency, no reset on read\n");
+	printf("NSS-DIAG UNIT OK: schema v2 target min(budget,127) full budget/ring/other, partial/zero reasons, fails, sources, large 64-bit, concurrency+reader under shared ring lock, irq/poll atomic, fresh read, no reset on read\n");
 	return 0;
 }

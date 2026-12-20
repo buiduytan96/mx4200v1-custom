@@ -16,6 +16,13 @@
  * smp_wmb()/smp_rmb() barriers. nss_diag_init() initializes all fields
  * explicitly; nss_diag_reset() is the single reset writer on the cold ring
  * startup path (never on IRQ/refill/poll hot paths).
+ *
+ * Refill posted/outcome fields are u64 written only by nss_diag_refill_done(),
+ * called with the single h2n empty-buffer ring spinlock held for both SOS and
+ * N2H, so they have one writer at a time. READ_ONCE/WRITE_ONCE keep aligned
+ * single-copy accesses for concurrent nss_diag_emit() without atomic RMW.
+ * snapshot_seq, irq_sos and sos_polls stay atomic64_t: reset, IRQ and poll
+ * paths do not share that ring lock.
  */
 enum nss_refill_src {
 	NSS_REFILL_SRC_SOS = 0,
@@ -37,22 +44,22 @@ struct nss_diag {
 	atomic64_t snapshot_seq;
 	atomic64_t irq_sos;
 	atomic64_t sos_polls;
-	atomic64_t refill_posted[NSS_DIAG_SRC_MAX];
-	atomic64_t full_budget[NSS_DIAG_SRC_MAX];
-	atomic64_t full_ring[NSS_DIAG_SRC_MAX];
-	atomic64_t full_other[NSS_DIAG_SRC_MAX];
-	atomic64_t partial_ring[NSS_DIAG_SRC_MAX];
-	atomic64_t partial_cap[NSS_DIAG_SRC_MAX];
-	atomic64_t partial_alloc[NSS_DIAG_SRC_MAX];
-	atomic64_t partial_map[NSS_DIAG_SRC_MAX];
-	atomic64_t partial_lent[NSS_DIAG_SRC_MAX];
-	atomic64_t partial_other[NSS_DIAG_SRC_MAX];
-	atomic64_t zero_cap[NSS_DIAG_SRC_MAX];
-	atomic64_t zero_ring[NSS_DIAG_SRC_MAX];
-	atomic64_t zero_alloc[NSS_DIAG_SRC_MAX];
-	atomic64_t zero_map[NSS_DIAG_SRC_MAX];
-	atomic64_t zero_lent[NSS_DIAG_SRC_MAX];
-	atomic64_t zero_other[NSS_DIAG_SRC_MAX];
+	u64 refill_posted[NSS_DIAG_SRC_MAX];
+	u64 full_budget[NSS_DIAG_SRC_MAX];
+	u64 full_ring[NSS_DIAG_SRC_MAX];
+	u64 full_other[NSS_DIAG_SRC_MAX];
+	u64 partial_ring[NSS_DIAG_SRC_MAX];
+	u64 partial_cap[NSS_DIAG_SRC_MAX];
+	u64 partial_alloc[NSS_DIAG_SRC_MAX];
+	u64 partial_map[NSS_DIAG_SRC_MAX];
+	u64 partial_lent[NSS_DIAG_SRC_MAX];
+	u64 partial_other[NSS_DIAG_SRC_MAX];
+	u64 zero_cap[NSS_DIAG_SRC_MAX];
+	u64 zero_ring[NSS_DIAG_SRC_MAX];
+	u64 zero_alloc[NSS_DIAG_SRC_MAX];
+	u64 zero_map[NSS_DIAG_SRC_MAX];
+	u64 zero_lent[NSS_DIAG_SRC_MAX];
+	u64 zero_other[NSS_DIAG_SRC_MAX];
 } __aligned(64);
 
 typedef void (*nss_diag_emit_fn)(void *ctx, const char *key, u64 value);
@@ -64,22 +71,22 @@ static inline void nss_diag_clear(struct nss_diag *d)
 	atomic64_set(&d->irq_sos, 0);
 	atomic64_set(&d->sos_polls, 0);
 	for (src = 0; src < NSS_DIAG_SRC_MAX; src++) {
-		atomic64_set(&d->refill_posted[src], 0);
-		atomic64_set(&d->full_budget[src], 0);
-		atomic64_set(&d->full_ring[src], 0);
-		atomic64_set(&d->full_other[src], 0);
-		atomic64_set(&d->partial_ring[src], 0);
-		atomic64_set(&d->partial_cap[src], 0);
-		atomic64_set(&d->partial_alloc[src], 0);
-		atomic64_set(&d->partial_map[src], 0);
-		atomic64_set(&d->partial_lent[src], 0);
-		atomic64_set(&d->partial_other[src], 0);
-		atomic64_set(&d->zero_cap[src], 0);
-		atomic64_set(&d->zero_ring[src], 0);
-		atomic64_set(&d->zero_alloc[src], 0);
-		atomic64_set(&d->zero_map[src], 0);
-		atomic64_set(&d->zero_lent[src], 0);
-		atomic64_set(&d->zero_other[src], 0);
+		WRITE_ONCE(d->refill_posted[src], 0);
+		WRITE_ONCE(d->full_budget[src], 0);
+		WRITE_ONCE(d->full_ring[src], 0);
+		WRITE_ONCE(d->full_other[src], 0);
+		WRITE_ONCE(d->partial_ring[src], 0);
+		WRITE_ONCE(d->partial_cap[src], 0);
+		WRITE_ONCE(d->partial_alloc[src], 0);
+		WRITE_ONCE(d->partial_map[src], 0);
+		WRITE_ONCE(d->partial_lent[src], 0);
+		WRITE_ONCE(d->partial_other[src], 0);
+		WRITE_ONCE(d->zero_cap[src], 0);
+		WRITE_ONCE(d->zero_ring[src], 0);
+		WRITE_ONCE(d->zero_alloc[src], 0);
+		WRITE_ONCE(d->zero_map[src], 0);
+		WRITE_ONCE(d->zero_lent[src], 0);
+		WRITE_ONCE(d->zero_other[src], 0);
 	}
 }
 
@@ -126,7 +133,18 @@ static inline int nss_diag_refill_target(int budget, int ring_capacity)
 	return budget < ring_capacity ? budget : ring_capacity;
 }
 
-/* One outcome atomic per nss_refill() call, plus one posted add if filled>0.
+/* Caller holds the h2n empty-buffer ring spinlock: one writer at a time. */
+static inline void nss_diag_inc_locked(u64 *v)
+{
+	WRITE_ONCE(*v, READ_ONCE(*v) + 1);
+}
+
+static inline void nss_diag_add_locked(u64 *v, int n)
+{
+	WRITE_ONCE(*v, READ_ONCE(*v) + (u64)n);
+}
+
+/* One outcome update per nss_refill() call, plus one posted add if filled>0.
  * filled==0: zero_* reason only (no-op cap/ring/other are not failures).
  * 0<filled<target: partial_* reason; alloc/map/lent are real failures.
  * filled>=target (target>0): full_* reason:
@@ -148,27 +166,27 @@ static inline void nss_diag_refill_done(struct nss_diag *d,
 
 	target = nss_diag_refill_target(budget, ring_capacity);
 	if (filled > 0)
-		atomic64_add(filled, &d->refill_posted[src]);
+		nss_diag_add_locked(&d->refill_posted[src], filled);
 
 	if (filled <= 0) {
 		switch (stop) {
 		case NSS_REFILL_STOP_CAP:
-			atomic64_inc(&d->zero_cap[src]);
+			nss_diag_inc_locked(&d->zero_cap[src]);
 			break;
 		case NSS_REFILL_STOP_RING_FULL:
-			atomic64_inc(&d->zero_ring[src]);
+			nss_diag_inc_locked(&d->zero_ring[src]);
 			break;
 		case NSS_REFILL_STOP_ALLOC_FAIL:
-			atomic64_inc(&d->zero_alloc[src]);
+			nss_diag_inc_locked(&d->zero_alloc[src]);
 			break;
 		case NSS_REFILL_STOP_MAP_FAIL:
-			atomic64_inc(&d->zero_map[src]);
+			nss_diag_inc_locked(&d->zero_map[src]);
 			break;
 		case NSS_REFILL_STOP_LENT_FAIL:
-			atomic64_inc(&d->zero_lent[src]);
+			nss_diag_inc_locked(&d->zero_lent[src]);
 			break;
 		default:
-			atomic64_inc(&d->zero_other[src]);
+			nss_diag_inc_locked(&d->zero_other[src]);
 			break;
 		}
 		return;
@@ -177,13 +195,13 @@ static inline void nss_diag_refill_done(struct nss_diag *d,
 	if (target > 0 && filled >= target) {
 		switch (stop) {
 		case NSS_REFILL_STOP_BUDGET:
-			atomic64_inc(&d->full_budget[src]);
+			nss_diag_inc_locked(&d->full_budget[src]);
 			break;
 		case NSS_REFILL_STOP_RING_FULL:
-			atomic64_inc(&d->full_ring[src]);
+			nss_diag_inc_locked(&d->full_ring[src]);
 			break;
 		default:
-			atomic64_inc(&d->full_other[src]);
+			nss_diag_inc_locked(&d->full_other[src]);
 			break;
 		}
 		return;
@@ -191,22 +209,22 @@ static inline void nss_diag_refill_done(struct nss_diag *d,
 
 	switch (stop) {
 	case NSS_REFILL_STOP_RING_FULL:
-		atomic64_inc(&d->partial_ring[src]);
+		nss_diag_inc_locked(&d->partial_ring[src]);
 		break;
 	case NSS_REFILL_STOP_CAP:
-		atomic64_inc(&d->partial_cap[src]);
+		nss_diag_inc_locked(&d->partial_cap[src]);
 		break;
 	case NSS_REFILL_STOP_ALLOC_FAIL:
-		atomic64_inc(&d->partial_alloc[src]);
+		nss_diag_inc_locked(&d->partial_alloc[src]);
 		break;
 	case NSS_REFILL_STOP_MAP_FAIL:
-		atomic64_inc(&d->partial_map[src]);
+		nss_diag_inc_locked(&d->partial_map[src]);
 		break;
 	case NSS_REFILL_STOP_LENT_FAIL:
-		atomic64_inc(&d->partial_lent[src]);
+		nss_diag_inc_locked(&d->partial_lent[src]);
 		break;
 	default:
-		atomic64_inc(&d->partial_other[src]);
+		nss_diag_inc_locked(&d->partial_other[src]);
 		break;
 	}
 }
@@ -252,22 +270,22 @@ static inline void nss_diag_emit(struct nss_diag *d, nss_diag_emit_fn emit,
 	irq_sos = (u64)atomic64_read(&d->irq_sos);
 	sos_polls = (u64)atomic64_read(&d->sos_polls);
 	for (src = 0; src < NSS_DIAG_SRC_MAX; src++) {
-		posted[src] = (u64)atomic64_read(&d->refill_posted[src]);
-		full_budget[src] = (u64)atomic64_read(&d->full_budget[src]);
-		full_ring[src] = (u64)atomic64_read(&d->full_ring[src]);
-		full_other[src] = (u64)atomic64_read(&d->full_other[src]);
-		partial_ring[src] = (u64)atomic64_read(&d->partial_ring[src]);
-		partial_cap[src] = (u64)atomic64_read(&d->partial_cap[src]);
-		partial_alloc[src] = (u64)atomic64_read(&d->partial_alloc[src]);
-		partial_map[src] = (u64)atomic64_read(&d->partial_map[src]);
-		partial_lent[src] = (u64)atomic64_read(&d->partial_lent[src]);
-		partial_other[src] = (u64)atomic64_read(&d->partial_other[src]);
-		zero_cap[src] = (u64)atomic64_read(&d->zero_cap[src]);
-		zero_ring[src] = (u64)atomic64_read(&d->zero_ring[src]);
-		zero_alloc[src] = (u64)atomic64_read(&d->zero_alloc[src]);
-		zero_map[src] = (u64)atomic64_read(&d->zero_map[src]);
-		zero_lent[src] = (u64)atomic64_read(&d->zero_lent[src]);
-		zero_other[src] = (u64)atomic64_read(&d->zero_other[src]);
+		posted[src] = READ_ONCE(d->refill_posted[src]);
+		full_budget[src] = READ_ONCE(d->full_budget[src]);
+		full_ring[src] = READ_ONCE(d->full_ring[src]);
+		full_other[src] = READ_ONCE(d->full_other[src]);
+		partial_ring[src] = READ_ONCE(d->partial_ring[src]);
+		partial_cap[src] = READ_ONCE(d->partial_cap[src]);
+		partial_alloc[src] = READ_ONCE(d->partial_alloc[src]);
+		partial_map[src] = READ_ONCE(d->partial_map[src]);
+		partial_lent[src] = READ_ONCE(d->partial_lent[src]);
+		partial_other[src] = READ_ONCE(d->partial_other[src]);
+		zero_cap[src] = READ_ONCE(d->zero_cap[src]);
+		zero_ring[src] = READ_ONCE(d->zero_ring[src]);
+		zero_alloc[src] = READ_ONCE(d->zero_alloc[src]);
+		zero_map[src] = READ_ONCE(d->zero_map[src]);
+		zero_lent[src] = READ_ONCE(d->zero_lent[src]);
+		zero_other[src] = READ_ONCE(d->zero_other[src]);
 		full[src] = full_budget[src] + full_ring[src] + full_other[src];
 		partial[src] = partial_ring[src] + partial_cap[src] +
 			       partial_alloc[src] + partial_map[src] +

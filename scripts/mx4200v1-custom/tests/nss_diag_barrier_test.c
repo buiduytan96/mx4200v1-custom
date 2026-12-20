@@ -49,14 +49,15 @@ static void atomic64_inc(atomic64_t *v)
 	rec(is_seq(v) ? EV_SEQ_INC : EV_INC);
 	__atomic_fetch_add(&v->counter, 1, __ATOMIC_RELAXED);
 }
-static void atomic64_add(long long i, atomic64_t *v)
-{
-	rec(EV_ADD);
-	__atomic_fetch_add(&v->counter, i, __ATOMIC_RELAXED);
-}
 #ifndef __aligned
 #define __aligned(x) __attribute__((aligned(x)))
 #endif
+#define READ_ONCE(x) \
+	(rec(EV_READ), __atomic_load_n(&(x), __ATOMIC_RELAXED))
+#define WRITE_ONCE(x, v) do { \
+	rec(EV_CLEAR); \
+	__atomic_store_n(&(x), (v), __ATOMIC_RELAXED); \
+} while (0)
 #define smp_wmb() rec(EV_WMB)
 #define smp_rmb() rec(EV_RMB)
 
@@ -149,6 +150,6 @@ int main(void)
 		fprintf(stderr, "NSS-DIAG BARRIER FAILED: %d failure(s)\n", failures);
 		return 1;
 	}
-	printf("NSS-DIAG BARRIER OK: init/write/read order; wmb after odd and before even; rmb after/before seq edges; 34 clears/reads\n");
+	printf("NSS-DIAG BARRIER OK: init/write/read order; wmb after odd and before even; rmb after/before seq edges; 34 clears/reads incl READ_ONCE/WRITE_ONCE\n");
 	return 0;
 }

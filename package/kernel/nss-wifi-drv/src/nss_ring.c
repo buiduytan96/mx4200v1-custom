@@ -684,6 +684,8 @@ static int nss_refill(struct nss_core *core, int budget,
 		nss_doorbell(core, NSS_H2N_INTR_EMPTY_BUF);
 	}
 
+	/* Outcome/posted fields have one writer under this shared ring lock. */
+	lockdep_assert_held(&ring->lock);
 	nss_diag_refill_done(&core->diag, src, budget, filled, stop,
 			     NSS_RING_USABLE_ENTRIES);
 

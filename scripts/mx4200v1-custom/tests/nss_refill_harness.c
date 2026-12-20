@@ -44,10 +44,12 @@ static inline void atomic_add(int i, atomic_t *a) { a->v += i; }
 static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 
 #ifndef READ_ONCE
-#define READ_ONCE(x) (x)
+#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #endif
 #ifndef WRITE_ONCE
-#define WRITE_ONCE(x, v) ((x) = (v))
+#define WRITE_ONCE(x, v) do { \
+	__atomic_store_n(&(x), (v), __ATOMIC_RELAXED); \
+} while (0)
 #endif
 #include "nss_diag.h"
 #include "nss_csum_obs.h"
@@ -93,6 +95,36 @@ typedef int irqreturn_t;
 struct platform_device { int dummy; };
 #define to_platform_device(x) ((struct platform_device *)(x))
 
+/* One fake ring lock, same role as core->h2n[0].lock in the real driver. */
+struct fake_spinlock { int v; };
+static _Thread_local struct fake_spinlock *tls_held_lock;
+static int lockdep_assert_calls, lockdep_assert_missing;
+static inline void fake_spin_lock(struct fake_spinlock *l)
+{
+	while (__atomic_exchange_n(&l->v, 1, __ATOMIC_ACQUIRE)) {
+		while (__atomic_load_n(&l->v, __ATOMIC_RELAXED))
+			;
+	}
+	tls_held_lock = l;
+}
+static inline void fake_spin_unlock(struct fake_spinlock *l)
+{
+	tls_held_lock = NULL;
+	__atomic_store_n(&l->v, 0, __ATOMIC_RELEASE);
+}
+static inline void harness_lockdep_assert_held(const struct fake_spinlock *l)
+{
+	lockdep_assert_calls++;
+	if (tls_held_lock != l) {
+		lockdep_assert_missing++;
+		fprintf(stderr,
+			"HARNESS FAIL [lockdep]: nss_refill ring lock not held\n");
+		fflush(stderr);
+		abort();
+	}
+}
+#define lockdep_assert_held(lock) harness_lockdep_assert_held(lock)
+
 struct h2n_descriptor {
 	u32 interface_num;
 	u32 buffer;
@@ -112,7 +144,7 @@ struct nss_if_mem_map {
 };
 struct nss_h2n_ring {
 	struct h2n_descriptor *desc;
-	int lock;
+	struct fake_spinlock lock;
 	u32 hlos_index;
 };
 struct nss_skb_cb {
@@ -207,9 +239,13 @@ static inline int request_irq(unsigned int irq,
 	(void)flags;
 	(void)name;
 	if (!request_irq_calls) {
+		long long posted;
+
 		first_request_seq = (int)atomic64_read(&ctx->core->diag.snapshot_seq);
-		first_request_posted = (int)atomic64_read(
-			&ctx->core->diag.refill_posted[NSS_REFILL_SRC_SOS]);
+		memcpy(&posted,
+		       &ctx->core->diag.refill_posted[NSS_REFILL_SRC_SOS],
+		       sizeof(posted));
+		first_request_posted = (int)posted;
 		first_request_diag_reset = csum_diag_reset_calls;
 		first_request_csum = (int)(ctx->core->csum_obs.q[0].count[0] +
 					   ctx->core->csum_obs.q[0].count[1] +
@@ -244,19 +280,24 @@ static inline void napi_enable(struct napi_struct *n) { (void)n; }
 #define pr_info(...) do { } while (0)
 
 
-struct harness_guard { int unused; };
-static inline struct harness_guard guard_spinlock_bh(void *lock)
+struct spinlock_bh_guard { struct fake_spinlock *lock; };
+static void spinlock_bh_guard_dtor(struct spinlock_bh_guard *g)
 {
-	(void)lock;
-	return (struct harness_guard){ 0 };
+	if (g->lock) {
+		fake_spin_unlock(g->lock);
+		g->lock = NULL;
+	}
 }
-#define guard(x) guard_##x
-#ifndef READ_ONCE
-#define READ_ONCE(x) (x)
-#endif
-#ifndef WRITE_ONCE
-#define WRITE_ONCE(x, v) ((x) = (v))
-#endif
+static inline struct spinlock_bh_guard
+spinlock_bh_guard_ctor(struct fake_spinlock *lock)
+{
+	fake_spin_lock(lock);
+	return (struct spinlock_bh_guard){ .lock = lock };
+}
+#define guard(_name)							\
+	struct _name##_guard _name##_guard_var				\
+		__attribute__((cleanup(_name##_guard_dtor))) =		\
+		_name##_guard_ctor
 #define dma_wmb() ((void)0)
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
@@ -427,6 +468,7 @@ static void expect_int(const char *name, const char *what,
 static void init_core(struct nss_core *core)
 {
 	memset(core, 0, sizeof(*core));
+	tls_held_lock = NULL;
 	memset(test_desc, 0, sizeof(test_desc));
 	memset(&test_map, 0, sizeof(test_map));
 	core->h2n[0].desc = test_desc;
@@ -889,12 +931,16 @@ int main(void)
 	case_sos_poll_and_source_separation();
 	case_isr_and_reset_wiring();
 	case_reset_snapshot();
+	if (lockdep_assert_calls == 0)
+		fail("lockdep", "nss_refill did not assert ring lock held");
+	if (lockdep_assert_missing)
+		fail("lockdep", "nss_refill ring lock assert saw unlocked calls");
 
 	if (failures) {
 		fprintf(stderr,
 			"NSS-REFILL HARNESS FAILED: %d failure(s)\n", failures);
 		return 1;
 	}
-	printf("NSS-REFILL HARNESS OK: real nss_refill/nss_poll_sos/nss_poll_n2h call, nss_isr cause wiring, nss_rings_start reset-before-request_irq with stubs; ring=128 usable=127; wrap/occupied/cap/zero/partial fails/full 127/budget small/zero/source separation/reset\n");
+	printf("NSS-REFILL HARNESS OK: real nss_refill/nss_poll_sos/nss_poll_n2h call, nss_isr cause wiring, nss_rings_start reset-before-request_irq with stubs; ring=128 usable=127; wrap/occupied/cap/zero/partial fails/full 127/budget small/zero/source separation/reset; refill_done lockdep assert calls=%d\n", lockdep_assert_calls);
 	return 0;
 }

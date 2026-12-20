@@ -89,6 +89,22 @@ def extract_csum(src, out):
         fh.write(text)
 
 
+def mutate_move_guard_after_diag(src, out):
+    a, b = find_function(src, "static int nss_refill(")
+    body = src[a:b]
+    guard = "\tguard(spinlock_bh)(&ring->lock);\n"
+    if body.count(guard) != 1:
+        raise SystemExit("expected one ring guard in nss_refill")
+    body = body.replace(guard, "", 1)
+    ret = "\treturn filled;\n"
+    if body.count(ret) != 1:
+        raise SystemExit("expected one return filled in nss_refill")
+    body = body.replace(ret, guard + ret, 1)
+    src = src[:a] + body + src[b:]
+    with open(out, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(src)
+
+
 def mutate_swap(src, out):
     spans = []
     for needle in ("static int nss_poll_sos(", "static int nss_poll_n2h("):
@@ -113,14 +129,16 @@ def mutate_swap(src, out):
 
 def main():
     if len(sys.argv) != 4 or sys.argv[1] not in ("extract", "mutate-swap",
-                                          "extract-csum"):
-        raise SystemExit("usage: nss_refill_extract.py extract|mutate-swap|extract-csum <in.c> <out>")
+                                          "mutate-unlock", "extract-csum"):
+        raise SystemExit("usage: nss_refill_extract.py extract|mutate-swap|mutate-unlock|extract-csum <in.c> <out>")
     mode, src_path, out_path = sys.argv[1:]
     src = open(src_path, encoding="utf-8").read()
     if mode == "extract":
         extract(src, out_path)
     elif mode == "extract-csum":
         extract_csum(src, out_path)
+    elif mode == "mutate-unlock":
+        mutate_move_guard_after_diag(src, out_path)
     else:
         mutate_swap(src, out_path)
 

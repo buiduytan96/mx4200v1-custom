@@ -43,6 +43,32 @@ while read -r idx token offset; do
 	echo "NSS-DIAG BARRIER MUTATION OK: removed $token at $offset caught (rc=$mrc)"
 done < "$TMP/barrier-mut/list.txt"
 
+# Stale-read regression mutation: drop READ_ONCE from the real header; the
+# barrier/read-event test must catch the lost reader edges.
+mkdir -p "$TMP/stale-mut"
+python3 - "$SRC/nss_diag.h" "$TMP/stale-mut/nss_diag.h" <<'PY'
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+if "READ_ONCE(" not in src:
+    raise SystemExit("no READ_ONCE calls to mutate")
+out = src.replace("READ_ONCE(", "(")
+Path(sys.argv[2]).write_text(out, encoding="utf-8", newline="\n")
+PY
+"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -I"$TMP/stale-mut" \
+	"$TESTS/nss_diag_barrier_test.c" -o "$TMP/stale-mut/test"
+set +e
+"$TMP/stale-mut/test" > "$TMP/stale-mut/log" 2>&1
+stale_rc=$?
+set -e
+if [ "$stale_rc" -eq 0 ] || ! grep -q 'BARRIER FAIL' "$TMP/stale-mut/log"; then
+	echo "NSS-DIAG MOCK FAILED: READ_ONCE removal not caught" >&2
+	cat "$TMP/stale-mut/log" >&2
+	exit 1
+fi
+echo "NSS-DIAG STALE-READ MUTATION OK: READ_ONCE removal caught (rc=$stale_rc)"
+
 build_harness() {
 	local src="$1" out="$2"
 	local dir
@@ -72,6 +98,23 @@ if [ "$mut_rc" -eq 0 ] || ! grep -q 'HARNESS FAIL' "$TMP/mut.log"; then
 fi
 echo "NSS-DIAG MUTATION OK: swapped SOS/N2H refill callers caught (rc=$mut_rc)"
 
+# Lock regression mutation: move the shared ring guard after the diagnostic
+# writes; lockdep_assert_held at the real call must catch it.
+mkdir -p "$TMP/mut-unlock"
+python3 "$TESTS/nss_refill_extract.py" mutate-unlock "$SRC/nss_ring.c" \
+	"$TMP/mut-unlock/nss_ring.c"
+build_harness "$TMP/mut-unlock/nss_ring.c" "$TMP/nss_refill_harness_unlock"
+set +e
+"$TMP/nss_refill_harness_unlock" > "$TMP/mut-unlock.log" 2>&1
+unlock_rc=$?
+set -e
+if [ "$unlock_rc" -eq 0 ] || ! grep -q 'lockdep' "$TMP/mut-unlock.log"; then
+	echo "NSS-DIAG MOCK FAILED: refill writes moved outside ring lock not caught (rc=$unlock_rc)" >&2
+	cat "$TMP/mut-unlock.log" >&2
+	exit 1
+fi
+echo "NSS-DIAG LOCK MUTATION OK: refill guard moved after diag writes caught (rc=$unlock_rc)"
+
 need() {
 	local pattern="$1" file="$2" label="$3"
 	grep -qF -- "$pattern" "$file" || {
@@ -94,6 +137,10 @@ need 'snapshot_valid' "$SRC/nss_diag.h" "snapshot reset/validity guard"
 need 'nss_diag_note_irq_sos' "$SRC/nss_ring.c" "SOS IRQ counter"
 need 'nss_diag_sos_poll_done' "$SRC/nss_ring.c" "SOS poll counter"
 need 'nss_diag_refill_done' "$SRC/nss_ring.c" "refill outcome counter"
+need 'lockdep_assert_held(&ring->lock);' "$SRC/nss_ring.c" "refill ring lock guard"
+need 'u64 refill_posted[NSS_DIAG_SRC_MAX];' "$SRC/nss_diag.h" "posted writer fields u64"
+need 'atomic64_t irq_sos;' "$SRC/nss_diag.h" "IRQ counter stays atomic64"
+need 'atomic64_t sos_polls;' "$SRC/nss_diag.h" "poll counter stays atomic64"
 need 'NSS_RING_USABLE_ENTRIES' "$SRC/nss_ring.c" "refill target capacity argument"
 need 'nss_diag_reset' "$SRC/nss_ring.c" "ring-start counter reset"
 # Single reset writer across the driver, only in nss_ring.c; one explicit
@@ -136,4 +183,4 @@ need 'nss_diag_emit' "$SRC/nss_core.c" "diag emitter"
 	echo "NSS-DIAG MOCK FAILED: printk on counter hot path" >&2
 	exit 1
 }
-echo "NSS-DIAG MOCK OK: real nss_refill/nss_isr/nss_rings_start harness (ring128/usable127, wrap, cap, zero, partial fail, full127/budget, sources, swap mutation, reset-before-IRQ), barrier order+mutation, single reset writer/init lifecycle, schema v2, debugfs success check"
+echo "NSS-DIAG MOCK OK: real nss_refill/nss_isr/nss_rings_start harness (ring128/usable127, wrap, cap, zero, partial fail, full127/budget, sources, swap/unlock mutations, lockdep ring guard, reset-before-IRQ), shared ring lock unit concurrency+reader with atomic irq/poll, barrier order+mutation, stale-read mutation, single reset writer/init lifecycle, schema v2, debugfs success check"
