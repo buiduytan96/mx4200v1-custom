@@ -44,6 +44,9 @@ static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 #define dma_rmb() do { } while (0)
 #define min_t(type, a, b) ({ type __a = (a); type __b = (b); __a < __b ? __a : __b; })
 #define container_of(ptr, type, member) 	((type *)((char *)(ptr) - offsetof(type, member)))
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#endif
 
 #include "nss_csum_obs.h"
 
@@ -199,6 +202,7 @@ static inline bool ip_is_fragment(const struct iphdr *iph)
 }
 static int harness_checksum_calls, harness_oob_calls, harness_gro_order;
 static int harness_first_checksum_order, harness_first_gro_order;
+static const struct sk_buff *last_checksum_skb;
 static inline __wsum csum_add(__wsum csum, __wsum addend)
 {
 	u32 res = (u32)csum, add = (u32)addend;
@@ -338,6 +342,7 @@ static __wsum skb_checksum(const struct sk_buff *skb, int offset, int len,
 	}
 	if (!harness_checksum_calls && harness_first_checksum_order == 0)
 		harness_first_checksum_order = ++harness_gro_order;
+	last_checksum_skb = skb;
 	harness_checksum_calls++;
 	return harness_csum_partial(skb->data + offset, len, csum);
 }
@@ -558,6 +563,7 @@ static void reset_stubs(void)
 	wifili_take = 0;
 	harness_checksum_calls = harness_oob_calls = harness_gro_order = 0;
 	harness_first_checksum_order = harness_first_gro_order = 0;
+	last_checksum_skb = NULL;
 	napi_complete_calls = enable_irq_calls = 0;
 	watched_core = NULL;
 	memset(&snap_at_complete, 0, sizeof(snap_at_complete));
@@ -719,6 +725,37 @@ static void check_fixture_unchanged(const char *name,
 		fail(name, "skb data/len did not follow eth_type_trans");
 }
 
+static int last_checksum_slot(void)
+{
+	unsigned int q, slot;
+
+	if (!last_checksum_skb)
+		return -1;
+	for (q = 0; q < 4; q++)
+		for (slot = 0; slot < NSS_RING_ENTRIES; slot++)
+			if (&test_skb[q][slot] == last_checksum_skb)
+				return (int)slot;
+	return -1;
+}
+
+static void reset_ring_skbs(int qid, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		struct sk_buff *skb = &test_skb[qid - 1][i];
+
+		skb->data = skb->head;
+		skb->len = 0;
+		skb->data_len = 0;
+		skb->ip_summed = CHECKSUM_NONE;
+		skb->protocol = 0;
+		skb->pkt_type = PACKET_HOST;
+		skb->encapsulation = false;
+		skb->vlan_tci = 0;
+	}
+}
+
 static void case_poll_wiring_order_and_fail_closed(void)
 {
 	static const char *const names[] = {
@@ -749,34 +786,120 @@ static void case_poll_wiring_order_and_fail_closed(void)
 		   napi_complete_calls, 1);
 	expect_int("poll-wiring", "enable_irq order", enable_irq_calls, 1);
 	expect_int("poll-wiring", "one checksum", harness_checksum_calls, 1);
+	expect_int("poll-wiring", "checksum slot", last_checksum_slot(), 0);
 	expect_int("poll-wiring", "no oob", harness_oob_calls, 0);
 	if (harness_first_checksum_order == 0 ||
 	    harness_first_gro_order == 0 ||
 	    harness_first_checksum_order >= harness_first_gro_order)
 		fail("poll-wiring", "sampled checksum did not precede GRO");
 	nss_csum_diag_read(&core.csum_diag, &snap);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_V4_ELIGIBLE, 4);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_V6_ELIGIBLE, 1);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_V4_MATCH, 1);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_V4_SET_SW_BAD, 0);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD, 0);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_SKIP_VLAN_TUNNEL, 1);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_SKIP_PROTOCOL, 2);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_SKIP_SHORT, 1);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_SKIP_IP_OPTIONS, 1);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_SKIP_FRAGMENT, 1);
-	expect_snap("poll-wiring", "post", &snap, 0, NSS_CSUM_DIAG_SKIP_LENGTH, 1);
+	expect_snap("poll-wiring", "post", &snap, 0,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 12);
+	expect_snap("poll-wiring", "post", &snap, 0,
+		    NSS_CSUM_DIAG_SELECTED, 1);
+	expect_snap("poll-wiring", "post", &snap, 0,
+		    NSS_CSUM_DIAG_V4_MATCH, 1);
+	for (i = NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR;
+	     i <= NSS_CSUM_DIAG_SELECTED_SKIP_LENGTH; i++)
+		expect_snap("poll-wiring", "post skip zero", &snap, 0, i, 0);
 	expect_snap("poll-wiring", "at complete", &snap_at_complete, 0,
-		    NSS_CSUM_DIAG_V4_ELIGIBLE, 4);
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 12);
+	expect_snap("poll-wiring", "at complete", &snap_at_complete, 0,
+		    NSS_CSUM_DIAG_SELECTED, 1);
 	expect_snap("poll-wiring", "at complete", &snap_at_complete, 0,
 		    NSS_CSUM_DIAG_V4_MATCH, 1);
 	expect_snap("poll-wiring", "at enable", &snap_at_enable, 0,
-		    NSS_CSUM_DIAG_V4_ELIGIBLE, 4);
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 12);
+	expect_snap("poll-wiring", "at enable", &snap_at_enable, 0,
+		    NSS_CSUM_DIAG_SELECTED, 1);
 	expect_snap("poll-wiring", "at enable", &snap_at_enable, 0,
 		    NSS_CSUM_DIAG_V4_MATCH, 1);
 	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
 		check_fixture_unchanged("poll-wiring", &core, 1, i,
 					fx(names[i]));
+}
+
+static int outcome_counter(int expect, bool v4)
+{
+	switch (expect) {
+	case FX_MATCH:
+		return v4 ? NSS_CSUM_DIAG_V4_MATCH : NSS_CSUM_DIAG_V6_MATCH;
+	case FX_FP:
+		return v4 ? NSS_CSUM_DIAG_V4_SET_SW_BAD :
+			    NSS_CSUM_DIAG_V6_SET_SW_BAD;
+	case FX_FN:
+		return v4 ? NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD :
+			    NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD;
+	case FX_SKIP_NONLINEAR:
+		return NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR;
+	case FX_SKIP_CSUM_STATE:
+		return NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE;
+	case FX_SKIP_VLAN_TUNNEL:
+		return NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL;
+	case FX_SKIP_PROTOCOL:
+		return NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL;
+	case FX_SKIP_SHORT:
+		return NSS_CSUM_DIAG_SELECTED_SKIP_SHORT;
+	case FX_SKIP_IP_OPTIONS:
+		return NSS_CSUM_DIAG_SELECTED_SKIP_IP_OPTIONS;
+	case FX_SKIP_FRAGMENT:
+		return NSS_CSUM_DIAG_SELECTED_SKIP_FRAGMENT;
+	case FX_SKIP_LENGTH:
+		return NSS_CSUM_DIAG_SELECTED_SKIP_LENGTH;
+	default:
+		return -1;
+	}
+}
+
+static void case_real_poll_all_fixtures(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < NSS_CSUM_DIAG_FIXTURE_COUNT; i++) {
+		const struct nss_csum_diag_fixture *f =
+			&nss_csum_diag_fixtures[i];
+		struct nss_core core;
+		struct nss_csum_diag_snapshot snap;
+		bool v4 = ((f->frame[12] << 8) | f->frame[13]) == ETH_P_IP;
+		bool eligible = f->expect == FX_MATCH ||
+				f->expect == FX_FP || f->expect == FX_FN;
+		int want = outcome_counter(f->expect, v4);
+		unsigned int c;
+		int rc;
+
+		init_core(&core);
+		core.csum_diag.q[0].sample_state = seed_for_target(0);
+		put_fixture(&core, 1, 0, f, NSS_N2H_BUFFER_PACKET);
+		publish_count(&core, 1, 1);
+		last_checksum_skb = NULL;
+		rc = poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_0);
+		expect_int(f->name, "poll return", rc, 1);
+		expect_int(f->name, "gro", gro_calls, 1);
+		expect_int(f->name, "checksum calls", harness_checksum_calls,
+			   eligible ? 1 : 0);
+		expect_int(f->name, "no oob", harness_oob_calls, 0);
+		check_fixture_unchanged(f->name, &core, 1, 0, f);
+		if (eligible) {
+			if (harness_first_checksum_order == 0 ||
+			    harness_first_gro_order == 0 ||
+			    harness_first_checksum_order >=
+				    harness_first_gro_order)
+				fail(f->name, "checksum not before GRO");
+			expect_int(f->name, "checksum slot",
+				   last_checksum_slot(), 0);
+		}
+		nss_csum_diag_read(&core.csum_diag, &snap);
+		for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++) {
+			u64 want_count = 0;
+
+			if (c == NSS_CSUM_DIAG_PACKETS_SEEN ||
+			    c == NSS_CSUM_DIAG_SELECTED ||
+			    (int)c == want)
+				want_count = 1;
+			expect_snap(f->name, "fixture counter", &snap, 0, c,
+				    want_count);
+		}
+	}
 }
 
 static void case_budget_exhausted_flush(void)
@@ -799,10 +922,12 @@ static void case_budget_exhausted_flush(void)
 	nss_csum_diag_read(&core.csum_diag, &snap);
 	expect_snap("budget-exhausted", "flushed no rearm", &snap, 1,
 		    NSS_CSUM_DIAG_V4_MATCH, 1);
-	expect_snap("budget-exhausted", "eligible", &snap, 1,
-		    NSS_CSUM_DIAG_V4_ELIGIBLE, 1);
+	expect_snap("budget-exhausted", "packets_seen", &snap, 1,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 1);
+	expect_snap("budget-exhausted", "selected", &snap, 1,
+		    NSS_CSUM_DIAG_SELECTED, 1);
 	expect_snap("budget-exhausted", "snap complete empty", &snap_at_complete,
-		    1, NSS_CSUM_DIAG_V4_ELIGIBLE, 0);
+		    1, NSS_CSUM_DIAG_PACKETS_SEEN, 0);
 
 	core.csum_diag.q[1].sample_state = seed_for_target(0);
 	watch_core(&core);
@@ -810,10 +935,15 @@ static void case_budget_exhausted_flush(void)
 	expect_int("budget-next", "second return", rc, 1);
 	expect_int("budget-next", "complete called", napi_complete_calls, 1);
 	expect_int("budget-next", "enable called", enable_irq_calls, 1);
+	expect_int("budget-next", "two checksums", harness_checksum_calls, 2);
 	expect_snap("budget-next", "complete sees prior+new", &snap_at_complete,
 		    1, NSS_CSUM_DIAG_V4_MATCH, 2);
+	expect_snap("budget-next", "complete selected", &snap_at_complete,
+		    1, NSS_CSUM_DIAG_SELECTED, 2);
 	expect_snap("budget-next", "enable sees prior+new", &snap_at_enable,
-		    1, NSS_CSUM_DIAG_V4_ELIGIBLE, 2);
+		    1, NSS_CSUM_DIAG_PACKETS_SEEN, 2);
+	expect_snap("budget-next", "enable selected", &snap_at_enable,
+		    1, NSS_CSUM_DIAG_SELECTED, 2);
 	check_fixture_unchanged("budget-next", &core, 2, 1, f);
 }
 
@@ -831,8 +961,10 @@ static void case_no_sample_vs_match(void)
 	rc = poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_2);
 	expect_int("no-sample", "poll return", rc, 1);
 	nss_csum_diag_read(&core.csum_diag, &snap);
-	expect_snap("no-sample", "eligible", &snap, 2,
-		    NSS_CSUM_DIAG_V4_ELIGIBLE, 1);
+	expect_snap("no-sample", "packets_seen", &snap, 2,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 1);
+	expect_snap("no-sample", "selected", &snap, 2,
+		    NSS_CSUM_DIAG_SELECTED, 0);
 	expect_snap("no-sample", "no match", &snap, 2,
 		    NSS_CSUM_DIAG_V4_MATCH, 0);
 	expect_int("no-sample", "no checksum", harness_checksum_calls, 0);
@@ -846,8 +978,10 @@ static void case_no_sample_vs_match(void)
 	expect_int("match", "poll return", rc, 1);
 	expect_int("match", "checksum calls", harness_checksum_calls, 1);
 	nss_csum_diag_read(&core.csum_diag, &snap);
-	expect_snap("match", "eligible", &snap, 2,
-		    NSS_CSUM_DIAG_V4_ELIGIBLE, 2);
+	expect_snap("match", "packets_seen", &snap, 2,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 2);
+	expect_snap("match", "selected", &snap, 2,
+		    NSS_CSUM_DIAG_SELECTED, 1);
 	expect_snap("match", "match", &snap, 2,
 		    NSS_CSUM_DIAG_V4_MATCH, 1);
 }
@@ -870,12 +1004,17 @@ static void case_queue_mapping_scope_and_reset(void)
 		nss_csum_diag_read(&core.csum_diag, &snap);
 		expect_snap("queue-map", "own queue", &snap, q,
 			    NSS_CSUM_DIAG_V4_MATCH, 1);
-		expect_snap("queue-map", "own eligible", &snap, q,
-			    NSS_CSUM_DIAG_V4_ELIGIBLE, 1);
+		expect_snap("queue-map", "own packets_seen", &snap, q,
+			    NSS_CSUM_DIAG_PACKETS_SEEN, 1);
+		expect_snap("queue-map", "own selected", &snap, q,
+			    NSS_CSUM_DIAG_SELECTED, 1);
 		for (unsigned int o = 0; o < NSS_CSUM_DIAG_QUEUES; o++)
-			if (o != q)
+			if (o != q) {
 				expect_snap("queue-map", "other empty", &snap, o,
-					    NSS_CSUM_DIAG_V4_ELIGIBLE, 0);
+					    NSS_CSUM_DIAG_PACKETS_SEEN, 0);
+				expect_snap("queue-map", "other selected", &snap, o,
+					    NSS_CSUM_DIAG_SELECTED, 0);
+			}
 	}
 
 	/* Empty-buffer ring 0 is outside the four data queues. */
@@ -889,9 +1028,12 @@ static void case_queue_mapping_scope_and_reset(void)
 	expect_int("empty-queue", "return", rc, 1);
 	expect_int("empty-queue", "gro", gro_calls, 1);
 	nss_csum_diag_read(&core.csum_diag, &snap);
-	for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++)
+	for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++) {
 		expect_snap("empty-queue", "not counted", &snap, q,
-			    NSS_CSUM_DIAG_V4_ELIGIBLE, 0);
+			    NSS_CSUM_DIAG_PACKETS_SEEN, 0);
+		expect_snap("empty-queue", "not selected", &snap, q,
+			    NSS_CSUM_DIAG_SELECTED, 0);
+	}
 
 	/* wifili-consumed frame never reaches GRO or diagnostic. */
 	init_core(&core);
@@ -904,8 +1046,10 @@ static void case_queue_mapping_scope_and_reset(void)
 	expect_int("wifili", "no gro", gro_calls, 0);
 	expect_int("wifili", "no checksum", harness_checksum_calls, 0);
 	nss_csum_diag_read(&core.csum_diag, &snap);
-	expect_snap("wifili", "eligible zero", &snap, 2,
-		    NSS_CSUM_DIAG_V4_ELIGIBLE, 0);
+	expect_snap("wifili", "packets zero", &snap, 2,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 0);
+	expect_snap("wifili", "selected zero", &snap, 2,
+		    NSS_CSUM_DIAG_SELECTED, 0);
 
 	/* Reset lifecycle clears data queues after traffic. */
 	init_core(&core);
@@ -915,23 +1059,243 @@ static void case_queue_mapping_scope_and_reset(void)
 	poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_0);
 	nss_csum_diag_reset(&core.csum_diag);
 	nss_csum_diag_read(&core.csum_diag, &snap);
-	for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++)
-		expect_snap("reset", "cleared", &snap, q,
-			    NSS_CSUM_DIAG_V4_ELIGIBLE, 0);
+	for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++) {
+		expect_snap("reset", "cleared packets", &snap, q,
+			    NSS_CSUM_DIAG_PACKETS_SEEN, 0);
+		expect_snap("reset", "cleared selected", &snap, q,
+			    NSS_CSUM_DIAG_SELECTED, 0);
+	}
+}
+
+struct budget_case {
+	int budget;
+	unsigned int ring;
+	u32 target;
+	int expect_selected;
+};
+
+static void case_budget_positions_and_carry(void)
+{
+	static const char *const names[2] = {
+		"ipv4_good_set", "ipv6_good_set",
+	};
+	static const struct budget_case cases[] = {
+		{ 0, 127, 0, 0 },
+		{ 1, 127, 0, 1 },
+		{ 1, 127, 1, 0 },
+		{ 64, 127, 63, 1 },
+		{ 64, 127, 64, 0 },
+		{ 64, 5, 4, 1 },
+		{ 64, 5, 5, 0 },
+		{ 65, 127, 64, 1 },
+		{ 65, 127, 65, 0 },
+		{ 127, 127, 126, 1 },
+		{ 127, 127, 127, 0 },
+		{ 65535, 127, 126, 1 },
+		{ 65535, 127, 127, 0 },
+	};
+	struct nss_core core;
+	struct nss_csum_diag_snapshot snap;
+	unsigned int c, i;
+	int rc;
+
+	for (c = 0; c < ARRAY_SIZE(cases); c++) {
+		const struct budget_case *bc = &cases[c];
+		unsigned int processed = bc->ring;
+		int want_complete;
+
+		if ((unsigned int)bc->budget < processed)
+			processed = (unsigned int)bc->budget;
+		want_complete = bc->budget > 0 &&
+				processed < (unsigned int)bc->budget;
+		init_core(&core);
+		for (i = 0; i < bc->ring; i++)
+			put_fixture(&core, 1, i, fx(names[i % 2]),
+				    NSS_N2H_BUFFER_PACKET);
+		core.csum_diag.q[0].sample_state = seed_for_target(bc->target);
+		publish_count(&core, 1, bc->ring);
+		last_checksum_skb = NULL;
+		rc = poll_data(&core, bc->budget, NSS_CAUSE_DATA_QUEUE_0);
+		expect_int("budget-matrix", "poll return", rc,
+			   (int)processed);
+		expect_int("budget-matrix", "ring hlos",
+			   core.n2h[1].hlos_index, (int)(processed & 127));
+		expect_int("budget-matrix", "map hlos",
+			   core.if_map->n2h_hlos_index[1],
+			   (int)(processed & 127));
+		expect_int("budget-matrix", "napi_complete",
+			   napi_complete_calls, want_complete);
+		expect_int("budget-matrix", "enable_irq",
+			   enable_irq_calls, want_complete);
+		expect_int("budget-matrix", "checksum calls",
+			   harness_checksum_calls, bc->expect_selected);
+		expect_int("budget-matrix", "checksum slot",
+			   last_checksum_slot(),
+			   bc->expect_selected ? (int)bc->target : -1);
+		nss_csum_diag_read(&core.csum_diag, &snap);
+		expect_snap("budget-matrix", "packets_seen", &snap, 0,
+			    NSS_CSUM_DIAG_PACKETS_SEEN, processed);
+		expect_snap("budget-matrix", "selected", &snap, 0,
+			    NSS_CSUM_DIAG_SELECTED, bc->expect_selected);
+		if (bc->expect_selected) {
+			unsigned int out = (bc->target % 2) ?
+				NSS_CSUM_DIAG_V6_MATCH :
+				NSS_CSUM_DIAG_V4_MATCH;
+
+			expect_snap("budget-matrix", "outcome", &snap, 0,
+				    out, 1);
+		}
+		for (i = NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR;
+		     i <= NSS_CSUM_DIAG_SELECTED_SKIP_LENGTH; i++)
+			expect_snap("budget-matrix", "skip zero", &snap, 0,
+				    i, 0);
+	}
+
+	/* Budget 64 leaves slot 64 pending; next poll raw position 0 is slot 64. */
+	init_core(&core);
+	for (i = 0; i < 127; i++)
+		put_fixture(&core, 1, i, fx(names[i % 2]),
+			    NSS_N2H_BUFFER_PACKET);
+	core.csum_diag.q[0].sample_state = seed_for_target(64);
+	publish_count(&core, 1, 127);
+	last_checksum_skb = NULL;
+	rc = poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("carry", "first return", rc, 64);
+	expect_int("carry", "first no checksum", harness_checksum_calls, 0);
+	expect_int("carry", "first hlos", core.n2h[1].hlos_index, 64);
+	nss_csum_diag_read(&core.csum_diag, &snap);
+	expect_snap("carry", "first packets", &snap, 0,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 64);
+	expect_snap("carry", "first selected", &snap, 0,
+		    NSS_CSUM_DIAG_SELECTED, 0);
+
+	core.csum_diag.q[0].sample_state = seed_for_target(0);
+	publish_count(&core, 1, 63);
+	last_checksum_skb = NULL;
+	rc = poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("carry", "second return", rc, 63);
+	expect_int("carry", "second checksum", harness_checksum_calls, 1);
+	expect_int("carry", "second slot", last_checksum_slot(), 64);
+	expect_int("carry", "second hlos", core.n2h[1].hlos_index, 127);
+	nss_csum_diag_read(&core.csum_diag, &snap);
+	expect_snap("carry", "total packets", &snap, 0,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 127);
+	expect_snap("carry", "total selected", &snap, 0,
+		    NSS_CSUM_DIAG_SELECTED, 1);
+	expect_snap("carry", "second match v4", &snap, 0,
+		    NSS_CSUM_DIAG_V4_MATCH, 1);
+}
+
+#define MIX_HARNESS_POLLS 8192
+static void case_mixed_excluded_raw_rate(void)
+{
+	static const char *const names[4] = {
+		"ipv4_good_set", "ipv6_good_set",
+		"ipv4_udp_like", "vlan_frame",
+	};
+	unsigned int pred_slot[128] = { 0 };
+	unsigned int exp_mod[4] = { 0 };
+	unsigned int slot_hist[127] = { 0 };
+	struct nss_core core;
+	struct nss_csum_diag_snapshot snap;
+	u32 st = 0x2468ace1u;
+	unsigned int i, t;
+
+	for (t = 0; t < MIX_HARNESS_POLLS; t++) {
+		unsigned int idx;
+
+		st = xorshift32(st);
+		if (!st)
+			st = 0x9e3779b9u;
+		idx = st & NSS_CSUM_DIAG_SAMPLE_MASK;
+		pred_slot[idx]++;
+		if (idx < 127)
+			exp_mod[idx % 4]++;
+	}
+	init_core(&core);
+	core.csum_diag.q[0].sample_state = 0x2468ace1u;
+	for (i = 0; i < 127; i++)
+		put_fixture(&core, 1, i, fx(names[i % 4]),
+			    NSS_N2H_BUFFER_PACKET);
+	reset_stubs();
+	core.csum_diag.q[0].sample_state = 0x2468ace1u;
+	for (t = 0; t < MIX_HARNESS_POLLS; t++) {
+		int rc, slot;
+
+		reset_ring_skbs(1, 127);
+		core.n2h[1].hlos_index = 0;
+		core.if_map->n2h_hlos_index[1] = 0;
+		publish_count(&core, 1, 127);
+		last_checksum_skb = NULL;
+		rc = poll_data(&core, 127, NSS_CAUSE_DATA_QUEUE_0);
+		expect_int("mix-harness", "poll return", rc, 127);
+		slot = last_checksum_slot();
+		if (slot >= 0) {
+			if (slot >= 127)
+				fail("mix-harness", "slot out of range");
+			else if ((slot % 4) >= 2)
+				fail("mix-harness", "excluded checksummed");
+			else
+				slot_hist[slot]++;
+		}
+	}
+	if (!pred_slot[127])
+		fail("mix-harness", "sample_at 127 did not occur");
+	nss_csum_diag_read(&core.csum_diag, &snap);
+	expect_snap("mix-harness", "packets_seen", &snap, 0,
+		    NSS_CSUM_DIAG_PACKETS_SEEN,
+		    (u64)MIX_HARNESS_POLLS * 127);
+	expect_snap("mix-harness", "selected", &snap, 0,
+		    NSS_CSUM_DIAG_SELECTED,
+		    MIX_HARNESS_POLLS - pred_slot[127]);
+	expect_snap("mix-harness", "match_v4", &snap, 0,
+		    NSS_CSUM_DIAG_V4_MATCH, exp_mod[0]);
+	expect_snap("mix-harness", "match_v6", &snap, 0,
+		    NSS_CSUM_DIAG_V6_MATCH, exp_mod[1]);
+	expect_snap("mix-harness", "skip protocol", &snap, 0,
+		    NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL, exp_mod[2]);
+	expect_snap("mix-harness", "skip vlan", &snap, 0,
+		    NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL, exp_mod[3]);
+	expect_int("mix-harness", "checksum calls", harness_checksum_calls,
+		   (int)(exp_mod[0] + exp_mod[1]));
+	expect_int("mix-harness", "no oob", harness_oob_calls, 0);
+	for (i = 0; i < 127; i++) {
+		u64 want = (i % 4) < 2 ? pred_slot[i] : 0;
+
+		if (slot_hist[i] != want) {
+			char msg[128];
+
+			snprintf(msg, sizeof(msg),
+				 "slot %u got %u want %llu", i,
+				 slot_hist[i], (unsigned long long)want);
+			fail("mix-harness", msg);
+			break;
+		}
+	}
+	printf("MIX_HARNESS polls=%d packets=%u miss_at_127=%u selected=%u exp_mod=%u,%u,%u,%u\n",
+	       MIX_HARNESS_POLLS, MIX_HARNESS_POLLS * 127, pred_slot[127],
+	       MIX_HARNESS_POLLS - pred_slot[127], exp_mod[0], exp_mod[1],
+	       exp_mod[2], exp_mod[3]);
 }
 
 int main(void)
 {
 	case_poll_wiring_order_and_fail_closed();
+	case_real_poll_all_fixtures();
 	case_budget_exhausted_flush();
 	case_no_sample_vs_match();
 	case_queue_mapping_scope_and_reset();
+	case_budget_positions_and_carry();
+	case_mixed_excluded_raw_rate();
 
 	if (failures) {
 		fprintf(stderr, "NSS-CSUM-DIAG HARNESS FAILED: %d failure(s)\n",
 			failures);
 		return 1;
 	}
-	printf("NSS-CSUM-DIAG HARNESS OK: real nss_data_recv/nss_poll_n2h, synthetic fixtures valid/bad/excluded, checksum before GRO, one sample per poll, flush before napi_complete/enable_irq, budget-exhausted flush without rearm, non-data/empty/wifili excluded, queue mapping, skb preservation, reset\n");
+	puts("NSS-CSUM-DIAG HARNESS OK: real nss_data_recv/nss_poll_n2h, v2 raw 1/128 mask127,");
+	puts("  31 fixtures per poll, positions 63/64/126 + sample_at 127 no clamp,");
+	puts("  budgets 0/1/64/65/127/65535, mixed excluded, FP/FN, max one sample/poll,");
+	puts("  flush before rearm/after exhausted, per-queue, skb unchanged, reset");
 	return 0;
 }

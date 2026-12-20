@@ -37,6 +37,13 @@
 
 #include "nss_drv.h"
 
+#define NSS_CSUM_CHECK_MARKER_OK \
+	"MX4DBG evt=NSS_CSUM_CHECK result=ok file=n2h_csum_check"
+#define NSS_CSUM_CHECK_MARKER_FAIL \
+	"MX4DBG evt=NSS_CSUM_CHECK result=fail file=n2h_csum_check"
+#define NSS_CSUM_CHECK_MARKER_VERSION \
+	" version=2 sample_divisor=128\n"
+
 /* Core control registers, in the "nphys" range. */
 #define NSS_CORE_RESET_CTRL		0x0004
 #define NSS_CORE_BAR			0x0008
@@ -1664,9 +1671,9 @@ static int nss_probe(struct platform_device *pdev)
 					     core->debugfs, core,
 					     &nss_csum_diag_fops);
 	if (!IS_ERR_OR_NULL(csum_diag_file))
-		pr_info("MX4DBG evt=NSS_CSUM_CHECK result=ok file=n2h_csum_check\n");
+		pr_info(NSS_CSUM_CHECK_MARKER_OK NSS_CSUM_CHECK_MARKER_VERSION);
 	else
-		pr_info("MX4DBG evt=NSS_CSUM_CHECK result=fail file=n2h_csum_check\n");
+		pr_info(NSS_CSUM_CHECK_MARKER_FAIL NSS_CSUM_CHECK_MARKER_VERSION);
 	pr_info("MX4DBG evt=NSS_PROBE result=ok\n");
 	return 0;
 }

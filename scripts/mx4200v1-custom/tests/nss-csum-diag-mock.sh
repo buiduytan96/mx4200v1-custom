@@ -110,8 +110,35 @@ need 'th->doff < 5 || (u32)th->doff * 4 > l4_len' "$SRC/nss_csum_diag.h" "TCP he
 need 'NSS_CSUM_DIAG_VERDICT_NO_SAMPLE' "$SRC/nss_csum_diag.h" "no-sample verdict"
 need 'NSS_CSUM_DIAG_VERDICT_MATCH' "$SRC/nss_csum_diag.h" "match verdict"
 need 'NSS_CSUM_DIAG_VERDICT_MISMATCH' "$SRC/nss_csum_diag.h" "mismatch verdict"
-need 'NSS_CSUM_DIAG_SAMPLE_MASK	63' "$SRC/nss_csum_diag.h" "bounded 1/64 poll sampling mask"
+need 'NSS_CSUM_DIAG_SAMPLE_DIVISOR	128' "$SRC/nss_csum_diag.h" \
+	"1/128 sampling divisor"
+need 'NSS_CSUM_DIAG_SAMPLE_MASK	127' "$SRC/nss_csum_diag.h" \
+	"7-bit raw position mask"
+need 'emit(ctx, "csum_check_version", 2);' "$SRC/nss_csum_diag.h" \
+	"schema v2 version"
+need 'emit(ctx, "sample_raw_packet", 1);' "$SRC/nss_csum_diag.h" \
+	"raw packet sampling flag"
+need 'emit(ctx, "sample_divisor", NSS_CSUM_DIAG_SAMPLE_DIVISOR);' \
+	"$SRC/nss_csum_diag.h" "divisor output"
+need '"sample_raw_packet"' \
+	"$ROOT/scripts/mx4200v1-custom/tests/nss_csum_diag_test.c" \
+	"test raw packet key"
+need '"sample_divisor"' \
+	"$ROOT/scripts/mx4200v1-custom/tests/nss_csum_diag_test.c" \
+	"test sample divisor key"
+need '"selected_skip_protocol"' "$SRC/nss_csum_diag.h" \
+	"selected-only skip key"
 need 'nss_csum_diag_field_keys' "$SRC/nss_csum_diag.h" "fixed output keys"
+need 'static_assert(NSS_RING_ENTRIES <= NSS_CSUM_DIAG_SAMPLE_DIVISOR' \
+	"$SRC/nss_drv.h" "ring/divisor compile-time bound"
+need 'version=2 sample_divisor=128' "$SRC/nss_core.c" \
+	"marker version/sample rate"
+need 'MX4DBG evt=NSS_CSUM_CHECK result=ok file=n2h_csum_check' \
+	"$ROOT/scripts/mx4200v1-custom/verify-artifacts.sh" "verify marker"
+need 'version=2 sample_divisor=128' \
+	"$ROOT/scripts/mx4200v1-custom/verify-artifacts.sh" "verify marker rate"
+need 'v2-128' "$ROOT/DEBUG-LOGS.md" "docs schema v2"
+need '1/128' "$ROOT/DEBUG-LOGS.md" "docs density"
 
 # Hard safety/scope limits on the diagnostic and existing path.
 reject 'skb->[A-Za-z0-9_]+[[:space:]]*=[^=]' "$SRC/nss_csum_diag.h" "diagnostic must not write skb fields"
@@ -122,6 +149,8 @@ reject 'smp_wmb|smp_rmb|dma_wmb|barrier\(' "$SRC/nss_csum_diag.h" "no new barrie
 reject 'printk|pr_info|pr_err|pr_warn|dev_warn|netdev_' "$SRC/nss_csum_diag.h" "no print in diagnostic"
 reject 'skb_copy|skb_clone|skb_linearize|pskb_' "$SRC/nss_csum_diag.h" "no skb mutation/copy/linearize"
 reject 'pr_(info|err|warn).*nss_csum_diag_' "$SRC/nss_ring.c" "no per-packet logging"
+reject '"eligible_v4"|"eligible_v6"|"skip_nonlinear"' \
+	"$SRC/nss_csum_diag.h" "v1 field names removed from v2 schema"
 
 need 'emit(ctx, "diag_version", 2);' "$SRC/nss_diag.h" "legacy diag v2 unchanged"
 need 'debugfs_create_file("n2h_csum", 0400' "$SRC/nss_core.c" "legacy observer debugfs still present"
@@ -158,4 +187,7 @@ file_line=$(grep -n 'debugfs_create_file("n2h_csum_check", 0400' "$SRC/nss_core.
 	echo "NSS-CSUM-DIAG MOCK FAILED: diag init must precede debugfs" >&2
 	exit 1
 }
-echo "NSS-CSUM-DIAG MOCK OK: independent oracle fixtures + ASan/UBSan unit + real nss_data_recv/nss_poll_n2h harness + flush-after-rearm mutation + fail-closed/static safety checks + legacy diag v2/n2h_csum intact"
+echo "NSS-CSUM-DIAG MOCK OK: v2 1/128 mask127, independent oracle fixtures" \
+	"+ ASan/UBSan unit + real nss_data_recv/nss_poll_n2h harness" \
+	"+ flush-after-rearm mutation + fail-closed/static safety checks" \
+	"+ ring/divisor bound + legacy diag v2/n2h_csum intact"

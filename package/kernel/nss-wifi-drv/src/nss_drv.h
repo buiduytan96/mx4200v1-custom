@@ -54,6 +54,10 @@
  */
 #define NSS_RING_STRIDE_ENTRIES	(NSS_RING_ENTRIES + 2)
 
+/* The diagnostic mask/divisor must cover every usable N2H raw position. */
+static_assert(NSS_RING_ENTRIES <= NSS_CSUM_DIAG_SAMPLE_DIVISOR,
+	      "csum diag sampling divisor must cover N2H ring");
+
 #define NSS_H2N_RING_EMPTY_BUF	0
 #define NSS_H2N_RING_COMMAND	1
 #define NSS_H2N_RING_DATA	3
