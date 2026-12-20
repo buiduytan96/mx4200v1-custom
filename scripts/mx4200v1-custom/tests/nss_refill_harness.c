@@ -43,7 +43,11 @@ static inline int atomic_read(const atomic_t *a) { return a->v; }
 static inline void atomic_add(int i, atomic_t *a) { a->v += i; }
 static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 
+#ifndef READ_ONCE
+#define READ_ONCE(x) (x)
+#endif
 #include "nss_diag.h"
+#include "nss_csum_obs.h"
 
 #define NSS_RING_ENTRIES 128
 #define NSS_RING_USABLE_ENTRIES (NSS_RING_ENTRIES - 1)
@@ -123,6 +127,7 @@ struct nss_irq_ctx {
 };
 struct nss_core {
 	struct nss_diag diag;
+	struct nss_csum_obs csum_obs;
 	struct nss_h2n_ring h2n[NSS_H2N_RINGS];
 	struct nss_if_mem_map *if_map;
 	u32 pool_size;
@@ -135,6 +140,7 @@ struct nss_core {
 
 static int disable_irq_calls, napi_schedule_calls, request_irq_calls;
 static int first_request_seq = -1, first_request_posted = -1;
+static int first_request_csum = -1;
 static int netdev_dummy;
 static int nss_poll_sos(struct napi_struct *napi, int budget);
 typedef int (*nss_poll_t)(struct napi_struct *napi, int budget);
@@ -191,6 +197,10 @@ static inline int request_irq(unsigned int irq,
 		first_request_seq = (int)atomic64_read(&ctx->core->diag.snapshot_seq);
 		first_request_posted = (int)atomic64_read(
 			&ctx->core->diag.refill_posted[NSS_REFILL_SRC_SOS]);
+		first_request_csum = (int)(ctx->core->csum_obs.q[0].count[0] +
+					   ctx->core->csum_obs.q[0].count[1] +
+					   ctx->core->csum_obs.q[0].count[2] +
+					   ctx->core->csum_obs.q[0].count[3]);
 	}
 	request_irq_calls++;
 	return 0;
@@ -227,8 +237,12 @@ static inline struct harness_guard guard_spinlock_bh(void *lock)
 	return (struct harness_guard){ 0 };
 }
 #define guard(x) guard_##x
+#ifndef READ_ONCE
 #define READ_ONCE(x) (x)
+#endif
+#ifndef WRITE_ONCE
 #define WRITE_ONCE(x, v) ((x) = (v))
+#endif
 #define dma_wmb() ((void)0)
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
@@ -249,7 +263,7 @@ static void reset_stubs(void)
 	alloc_calls = map_calls = lent_calls = unmap_calls = free_calls = 0;
 	doorbell_calls = printk_calls = skb_used = 0;
 	disable_irq_calls = napi_schedule_calls = request_irq_calls = 0;
-	first_request_seq = first_request_posted = -1;
+	first_request_seq = first_request_posted = first_request_csum = -1;
 	fail_alloc_at = fail_map_at = fail_lent_at = -1;
 	next_dma = 0x1000;
 }
@@ -404,6 +418,8 @@ static void init_core(struct nss_core *core)
 	core->pool_size = 1000;
 	nss_diag_init(&core->diag);
 	nss_diag_reset(&core->diag);
+	nss_csum_obs_init(&core->csum_obs);
+	nss_csum_obs_reset(&core->csum_obs);
 	reset_stubs();
 }
 
@@ -758,6 +774,7 @@ static void case_isr_and_reset_wiring(void)
 	struct nss_core core;
 	struct nss_irq_ctx ctx;
 	struct capture c;
+	struct nss_csum_obs_batch csum_batch = { { 0 } };
 	irqreturn_t ret;
 	int rc;
 
@@ -766,6 +783,10 @@ static void case_isr_and_reset_wiring(void)
 	rc = nss_refill(&core, 3, NSS_REFILL_SRC_SOS);
 	expect_int("reset-wiring", "prefill return", rc, 3);
 	nss_diag_sos_poll_done(&core.diag, 3);
+	nss_csum_obs_note(&csum_batch, 0x0002);
+	nss_csum_obs_flush(&core.csum_obs, 0, &csum_batch);
+	expect_int("reset-wiring", "pre-csum count",
+		   core.csum_obs.q[0].count[2], 1);
 	reset_stubs();
 	rc = nss_rings_start(&core);
 	expect_int("reset-wiring", "nss_rings_start rc", rc, 0);
@@ -774,6 +795,10 @@ static void case_isr_and_reset_wiring(void)
 		   first_request_seq, 4);
 	expect_int("reset-wiring", "first request posted",
 		   first_request_posted, 0);
+	expect_int("reset-wiring", "first request csum reset",
+		   first_request_csum, 0);
+	expect_int("reset-wiring", "post-start csum count",
+		   core.csum_obs.q[0].count[2], 0);
 	render(&core, &c);
 	expect_val(&c, "reset-wiring", "snapshot_valid", 1);
 	expect_val(&c, "reset-wiring", "snapshot_seq", 4);

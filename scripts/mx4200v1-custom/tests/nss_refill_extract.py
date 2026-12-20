@@ -80,6 +80,15 @@ def extract(src, out):
         fh.write(text)
 
 
+def extract_csum(src, out):
+    data_recv = function_text(src, "static bool nss_data_recv(")
+    poll_n2h = function_text(src, "static int nss_poll_n2h(")
+    text = "/* generated from actual nss_ring.c; do not edit */\n"
+    text += data_recv + "\n\n" + poll_n2h + "\n"
+    with open(out, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
 def mutate_swap(src, out):
     spans = []
     for needle in ("static int nss_poll_sos(", "static int nss_poll_n2h("):
@@ -103,12 +112,15 @@ def mutate_swap(src, out):
 
 
 def main():
-    if len(sys.argv) != 4 or sys.argv[1] not in ("extract", "mutate-swap"):
-        raise SystemExit("usage: nss_refill_extract.py extract|mutate-swap <in.c> <out>")
+    if len(sys.argv) != 4 or sys.argv[1] not in ("extract", "mutate-swap",
+                                          "extract-csum"):
+        raise SystemExit("usage: nss_refill_extract.py extract|mutate-swap|extract-csum <in.c> <out>")
     mode, src_path, out_path = sys.argv[1:]
     src = open(src_path, encoding="utf-8").read()
     if mode == "extract":
         extract(src, out_path)
+    elif mode == "extract-csum":
+        extract_csum(src, out_path)
     else:
         mutate_swap(src, out_path)
 

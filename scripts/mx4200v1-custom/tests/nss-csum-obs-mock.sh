@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Offline tests for the observer-only N2H checksum flag counters:
+# 1) shared header unit test (classification, aggregate, schema, reset)
+# 2) harness compiling the real nss_data_recv()/nss_poll_n2h() bodies
+#    extracted from nss_ring.c with safe stubs
+# 3) static ABI/lifecycle/wiring checks on the real driver sources
+set -euo pipefail
+ROOT=$(cd "$(dirname -- "$0")/../../.." && pwd)
+SRC="$ROOT/package/kernel/nss-wifi-drv/src"
+TESTS="$ROOT/scripts/mx4200v1-custom/tests"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+CC_BIN="${CC:-cc}"
+command -v "$CC_BIN" >/dev/null 2>&1 || {
+	echo "NSS-CSUM-OBS MOCK FAILED: C compiler missing" >&2
+	exit 1
+}
+
+"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -I"$SRC" \
+	"$TESTS/nss_csum_obs_test.c" -o "$TMP/nss_csum_obs_test"
+"$TMP/nss_csum_obs_test"
+
+python3 "$TESTS/nss_refill_extract.py" extract-csum \
+	"$SRC/nss_ring.c" "$TMP/nss_csum_generated.h"
+"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+	-Wno-sign-compare -I"$TMP" -I"$SRC" \
+	"$TESTS/nss_csum_obs_harness.c" -o "$TMP/nss_csum_obs_harness"
+"$TMP/nss_csum_obs_harness"
+
+need() {
+	local pattern="$1" file="$2" label="$3"
+	grep -qF -- "$pattern" "$file" || {
+		echo "NSS-CSUM-OBS MOCK FAILED: missing $label ($pattern in $file)" >&2
+		exit 1
+	}
+}
+reject() {
+	local pattern="$1" file="$2" label="$3"
+	if grep -qE -- "$pattern" "$file"; then
+		echo "NSS-CSUM-OBS MOCK FAILED: $label ($pattern in $file)" >&2
+		exit 1
+	fi
+}
+
+need '#include "nss_csum_obs.h"' "$SRC/nss_drv.h" "observer header include"
+need 'struct nss_csum_obs csum_obs;' "$SRC/nss_drv.h" "per-core observer state"
+need 'static_assert(sizeof(struct n2h_descriptor) == 32);' "$SRC/nss_drv.h" "N2H descriptor size assert"
+need 'static_assert(offsetof(struct n2h_descriptor, bit_flags) == 14);' "$SRC/nss_drv.h" "bit_flags offset 14 assert"
+need 'static_assert(offsetof(struct n2h_descriptor, buffer_type) == 16);' "$SRC/nss_drv.h" "buffer_type offset 16 assert"
+need '#define NSS_N2H_FLAG_IPV4_IP_CHECKSUM_VALID' "$SRC/nss_csum_obs.h" "0x0001 flag"
+need '#define NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID' "$SRC/nss_csum_obs.h" "0x0002 flag"
+need 'flags & (NSS_N2H_FLAG_IPV4_IP_CHECKSUM_VALID |' "$SRC/nss_csum_obs.h" "mask low two verdict bits"
+need 'NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID);' "$SRC/nss_csum_obs.h" "mask ends before unknown bits"
+need 'struct nss_csum_obs_queue' "$SRC/nss_csum_obs.h" "aligned per-queue state"
+need '} __aligned(64);' "$SRC/nss_csum_obs.h" "cacheline alignment"
+need 'nss_csum_obs_note' "$SRC/nss_ring.c" "batch note in data recv"
+need 'nss_csum_obs_flush' "$SRC/nss_ring.c" "batch flush in poll"
+need 'nss_csum_obs_reset(&core->csum_obs);' "$SRC/nss_ring.c" "ring-start observer reset"
+need 'nss_csum_obs_init(&core->csum_obs);' "$SRC/nss_core.c" "probe observer init"
+need 'debugfs_create_file("n2h_csum", 0400' "$SRC/nss_core.c" "read-only observer debugfs file"
+need 'DEFINE_SHOW_ATTRIBUTE(nss_csum_obs);' "$SRC/nss_core.c" "read-only show handler"
+need 'nss_csum_obs_emit(&core->csum_obs' "$SRC/nss_core.c" "observer emitter"
+need 'if (!IS_ERR_OR_NULL(csum_obs_file))' "$SRC/nss_core.c" "debugfs success check"
+need 'MX4DBG evt=NSS_CSUM_OBS result=ok file=n2h_csum' "$SRC/nss_core.c" "success marker"
+need 'MX4DBG evt=NSS_CSUM_OBS result=fail file=n2h_csum' "$SRC/nss_core.c" "failure marker"
+
+# Legacy diag schema stays v2 and untouched by the observer header.
+need 'emit(ctx, "diag_version", 2);' "$SRC/nss_diag.h" "legacy diag schema version"
+reject 'csum_obs' "$SRC/nss_diag.h" "legacy diag must not depend on observer"
+
+# Observer hot path: no atomics, no packet content reads, no printk, no
+# checksum verdict mutation. Only metadata bit_flags is classified.
+reject 'atomic64_|atomic_inc|atomic_add' "$SRC/nss_csum_obs.h" "no atomics in observer"
+reject 'printk|pr_info|pr_err|pr_warn|dev_warn|netdev_' "$SRC/nss_csum_obs.h" "no print in observer"
+reject 'skb->data|skb_headlen|skb_copy|payload' "$SRC/nss_csum_obs.h" "no packet content access"
+reject 'ip_summed[[:space:]]*=[^=]' "$SRC/nss_ring.c" "no ip_summed assignment in ring RX"
+reject 'CHECKSUM_UNNECESSARY' "$SRC/nss_ring.c" "ring must not set CHECKSUM_UNNECESSARY"
+reject 'CHECKSUM_UNNECESSARY' "$SRC/nss_csum_obs.h" "header must not set CHECKSUM_UNNECESSARY"
+reject 'pr_(info|err|warn).*nss_csum_obs_' "$SRC/nss_ring.c" "no per-packet logging"
+
+[ "$(grep -c 'nss_csum_obs_reset(&core->csum_obs);' "$SRC/nss_ring.c")" -eq 1 ] || {
+	echo "NSS-CSUM-OBS MOCK FAILED: expected one observer reset in nss_ring.c" >&2
+	exit 1
+}
+[ "$(grep -c 'nss_csum_obs_init(&core->csum_obs);' "$SRC/nss_core.c")" -eq 1 ] || {
+	echo "NSS-CSUM-OBS MOCK FAILED: expected one observer init in nss_core.c" >&2
+	exit 1
+}
+init_line=$(grep -n 'nss_csum_obs_init(&core->csum_obs);' "$SRC/nss_core.c" | cut -d: -f1)
+file_line=$(grep -n 'debugfs_create_file("n2h_csum", 0400' "$SRC/nss_core.c" | cut -d: -f1)
+[ "$init_line" -lt "$file_line" ] || {
+	echo "NSS-CSUM-OBS MOCK FAILED: observer init must precede debugfs" >&2
+	exit 1
+}
+[ "$(grep -c 'nss_csum_obs_flush' "$SRC/nss_ring.c")" -eq 1 ] || {
+	echo "NSS-CSUM-OBS MOCK FAILED: expected one batch flush in nss_ring.c" >&2
+	exit 1
+}
+flush_line=$(grep -n 'nss_csum_obs_flush' "$SRC/nss_ring.c" | cut -d: -f1)
+next_line=$(grep -n '^next:' "$SRC/nss_ring.c" | cut -d: -f1)
+[ "$flush_line" -gt "$next_line" ] || {
+	echo "NSS-CSUM-OBS MOCK FAILED: batch flush must be outside the descriptor loop" >&2
+	exit 1
+}
+echo "NSS-CSUM-OBS MOCK OK: unit + real nss_data_recv/nss_poll_n2h harness, ABI offset/flag checks, read-only debugfs, reset lifecycle, no atomics/printk/ip_summed change, legacy diag intact"
