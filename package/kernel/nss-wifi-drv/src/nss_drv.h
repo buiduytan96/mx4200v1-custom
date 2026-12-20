@@ -10,6 +10,7 @@
 #ifndef __NSS_DRV_H
 #define __NSS_DRV_H
 
+#include <asm/barrier.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
@@ -444,8 +445,8 @@ struct nss_core {
 	atomic_t buffers_queued;
 	u64 tx_dup;		/* transmitted buffers the firmware returned again */
 
-	/* Debug-only SOS/refill counters; reset at each ring start. */
-	struct nss_diag diag __aligned(64);
+	/* Debug-only SOS/refill counters; type is aligned to a cacheline. */
+	struct nss_diag diag;
 
 	/* Every buffer lent to the firmware, so that halting the core can
 	 * take them back. The descriptor that lent one cannot be used for

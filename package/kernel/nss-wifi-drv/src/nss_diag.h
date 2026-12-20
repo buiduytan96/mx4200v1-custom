@@ -11,6 +11,11 @@
  * can be posted per call. The outcome target is min(budget, ring usable).
  * Updates are one outcome atomic per refill call (plus one posted atomic
  * when filled>0), never per buffer.
+ *
+ * Caller provides u64, atomic64_t, atomic64 accessors and Linux
+ * smp_wmb()/smp_rmb() barriers. nss_diag_init() initializes all fields
+ * explicitly; nss_diag_reset() is the single reset writer on the cold ring
+ * startup path (never on IRQ/refill/poll hot paths).
  */
 enum nss_refill_src {
 	NSS_REFILL_SRC_SOS = 0,
@@ -48,16 +53,14 @@ struct nss_diag {
 	atomic64_t zero_map[NSS_DIAG_SRC_MAX];
 	atomic64_t zero_lent[NSS_DIAG_SRC_MAX];
 	atomic64_t zero_other[NSS_DIAG_SRC_MAX];
-};
+} __aligned(64);
 
 typedef void (*nss_diag_emit_fn)(void *ctx, const char *key, u64 value);
 
-/* Odd seq means reset in progress; even seq is a complete generation. */
-static inline void nss_diag_reset(struct nss_diag *d)
+static inline void nss_diag_clear(struct nss_diag *d)
 {
 	unsigned int src;
 
-	atomic64_inc(&d->snapshot_seq);
 	atomic64_set(&d->irq_sos, 0);
 	atomic64_set(&d->sos_polls, 0);
 	for (src = 0; src < NSS_DIAG_SRC_MAX; src++) {
@@ -78,6 +81,25 @@ static inline void nss_diag_reset(struct nss_diag *d)
 		atomic64_set(&d->zero_lent[src], 0);
 		atomic64_set(&d->zero_other[src], 0);
 	}
+}
+
+/* Explicit cold init for a fresh instance (after kzalloc in probe). */
+static inline void nss_diag_init(struct nss_diag *d)
+{
+	atomic64_set(&d->snapshot_seq, 0);
+	nss_diag_clear(d);
+}
+
+/* Single reset writer: cold ring-start path under core lifecycle before any
+ * IRQ is requested. Odd seq means reset in progress; even seq is complete.
+ * smp_wmb pairs with the reader smp_rmb on both sequence edges.
+ */
+static inline void nss_diag_reset(struct nss_diag *d)
+{
+	atomic64_inc(&d->snapshot_seq);
+	smp_wmb();	/* publish odd seq before clearing counters */
+	nss_diag_clear(d);
+	smp_wmb();	/* publish cleared counters before even seq */
 	atomic64_inc(&d->snapshot_seq);
 }
 
@@ -190,16 +212,20 @@ static inline void nss_diag_refill_done(struct nss_diag *d,
 }
 
 /* Read every atomic once into a local snapshot; totals/relations are computed
- * from those same reads. snapshot_valid=0 means a reset overlapped this read
- * (seq odd or changed); discard that sample. Concurrent traffic can still
- * move individual counters; use delta of stable samples or idle reads.
+ * from those same reads. smp_rmb on both sequence edges (paired with the reset
+ * writer smp_wmb) makes snapshot_valid=1 a valid reset-epoch check only: it
+ * does NOT make traffic updates transactional. snapshot_valid=0 means reset
+ * overlapped this read (seq odd or changed); discard that sample. Under
+ * traffic discard deltas whose samples fail snapshot_valid/seq checks, are
+ * unstable, or violate expected poll/zero relations (e.g. sos_polls_zero >
+ * sos_polls); use repeated stable/idle samples.
  */
 static inline void nss_diag_emit(struct nss_diag *d, nss_diag_emit_fn emit,
 				 void *ctx)
 {
 	u64 seq_before = (u64)atomic64_read(&d->snapshot_seq);
-	u64 irq_sos = (u64)atomic64_read(&d->irq_sos);
-	u64 sos_polls = (u64)atomic64_read(&d->sos_polls);
+	u64 irq_sos;
+	u64 sos_polls;
 	u64 posted[NSS_DIAG_SRC_MAX];
 	u64 full_budget[NSS_DIAG_SRC_MAX];
 	u64 full_ring[NSS_DIAG_SRC_MAX];
@@ -222,6 +248,9 @@ static inline void nss_diag_emit(struct nss_diag *d, nss_diag_emit_fn emit,
 	u64 zero_sos;
 	unsigned int src;
 
+	smp_rmb();	/* order counter reads after seq_before */
+	irq_sos = (u64)atomic64_read(&d->irq_sos);
+	sos_polls = (u64)atomic64_read(&d->sos_polls);
 	for (src = 0; src < NSS_DIAG_SRC_MAX; src++) {
 		posted[src] = (u64)atomic64_read(&d->refill_posted[src]);
 		full_budget[src] = (u64)atomic64_read(&d->full_budget[src]);
@@ -247,6 +276,7 @@ static inline void nss_diag_emit(struct nss_diag *d, nss_diag_emit_fn emit,
 			    zero_map[src] + zero_lent[src] + zero_other[src];
 		calls[src] = full[src] + partial[src] + zero[src];
 	}
+	smp_rmb();	/* order seq_after after counter reads */
 	seq_after = (u64)atomic64_read(&d->snapshot_seq);
 	zero_sos = zero[NSS_REFILL_SRC_SOS];
 

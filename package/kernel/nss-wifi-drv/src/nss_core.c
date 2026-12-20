@@ -1484,6 +1484,7 @@ static int nss_probe(struct platform_device *pdev)
 	if (!core)
 		return -ENOMEM;
 
+	nss_diag_init(&core->diag);
 	core->dev = dev;
 	core->soc = of_machine_is_compatible("qcom,ipq6018") ? &nss_ipq6018 :
 							       &nss_ipq8074;
