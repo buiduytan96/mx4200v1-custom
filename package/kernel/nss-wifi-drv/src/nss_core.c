@@ -1271,6 +1271,23 @@ static int nss_rx_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(nss_rx);
 
+static void nss_diag_seq_emit(void *ctx, const char *key, u64 value)
+{
+	struct seq_file *s = ctx;
+
+	seq_printf(s, "%s %llu\n", key, (unsigned long long)value);
+}
+
+static int nss_diag_show(struct seq_file *s, void *unused)
+{
+	struct nss_core *core = s->private;
+
+	nss_diag_emit(&core->diag, nss_diag_seq_emit, s);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(nss_diag);
+
 static int nss_wifili_show(struct seq_file *s, void *unused)
 {
 	return nss_wifili_start(s);
@@ -1597,7 +1614,10 @@ static int nss_probe(struct platform_device *pdev)
 			    &nss_mesh_fops);
 	debugfs_create_file("redir", 0400, core->debugfs, core,
 			    &nss_redir_fops);
+	debugfs_create_file("diag", 0400, core->debugfs, core,
+			    &nss_diag_fops);
 
+	pr_info("MX4DBG evt=NSS_DIAG result=ok file=diag\n");
 	pr_info("MX4DBG evt=NSS_PROBE result=ok\n");
 	return 0;
 }

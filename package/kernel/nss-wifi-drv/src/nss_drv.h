@@ -21,6 +21,7 @@
 #include <linux/workqueue.h>
 
 #include "nss_fw.h"
+#include "nss_diag.h"
 
 /* Ring geometry. The index page always describes 16 host-to-firmware and 15
  * firmware-to-host slots whatever the SoC populates, so the arrays are sized
@@ -440,6 +441,9 @@ struct nss_core {
 	u64 link_desc_returned;
 	atomic_t buffers_queued;
 	u64 tx_dup;		/* transmitted buffers the firmware returned again */
+
+	/* Debug-only SOS/refill counters; reset at each ring start. */
+	struct nss_diag diag;
 
 	/* Every buffer lent to the firmware, so that halting the core can
 	 * take them back. The descriptor that lent one cannot be used for

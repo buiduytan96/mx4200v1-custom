@@ -587,11 +587,13 @@ static int nss_lent_init(struct nss_core *core, u32 n)
 	return 0;
 }
 
-static int nss_refill(struct nss_core *core, int budget)
+static int nss_refill(struct nss_core *core, int budget,
+		      enum nss_refill_src src)
 {
 	struct nss_h2n_ring *ring = &core->h2n[NSS_H2N_RING_EMPTY_BUF];
 	struct nss_if_mem_map *map = core->if_map;
 	u32 size = NSS_EMPTY_BUFFER_ALLOC;
+	enum nss_refill_stop stop = NSS_REFILL_STOP_OTHER;
 	int filled = 0;
 	int ret;
 
@@ -603,11 +605,15 @@ static int nss_refill(struct nss_core *core, int budget)
 		struct sk_buff *skb;
 		dma_addr_t dma;
 
-		if (atomic_read(&core->buffers_queued) + filled >= core->pool_size)
+		if (atomic_read(&core->buffers_queued) + filled >= core->pool_size) {
+			stop = NSS_REFILL_STOP_CAP;
 			break;
+		}
 
-		if (next == READ_ONCE(map->h2n_nss_index[NSS_H2N_RING_EMPTY_BUF]))
+		if (next == READ_ONCE(map->h2n_nss_index[NSS_H2N_RING_EMPTY_BUF])) {
+			stop = NSS_REFILL_STOP_RING_FULL;
 			break;
+		}
 
 		/* Custody of these buffers passes to the firmware for as long
 		 * as it likes, so they are allocated outright rather than
@@ -616,6 +622,7 @@ static int nss_refill(struct nss_core *core, int budget)
 		 */
 		skb = alloc_skb(size, GFP_ATOMIC);
 		if (!skb) {
+			stop = NSS_REFILL_STOP_ALLOC_FAIL;
 			pr_info_ratelimited("MX4DBG evt=NSS_REFILL_FAIL reason=alloc_skb\n");
 			break;
 		}
@@ -623,6 +630,7 @@ static int nss_refill(struct nss_core *core, int budget)
 		dma = dma_map_single(core->dev, skb->head, size,
 				     DMA_FROM_DEVICE);
 		if (dma_mapping_error(core->dev, dma)) {
+			stop = NSS_REFILL_STOP_MAP_FAIL;
 			kfree_skb(skb);
 			break;
 		}
@@ -631,6 +639,7 @@ static int nss_refill(struct nss_core *core, int budget)
 
 		ret = nss_lent_take(core, skb);
 		if (ret < 0) {
+			stop = NSS_REFILL_STOP_LENT_FAIL;
 			pr_info_ratelimited("MX4DBG evt=NSS_REFILL_FAIL reason=lent_take rc=%d\n", ret);
 			dma_unmap_single(core->dev, dma, size, DMA_FROM_DEVICE);
 			kfree_skb(skb);
@@ -652,6 +661,9 @@ static int nss_refill(struct nss_core *core, int budget)
 		filled++;
 	}
 
+	if (budget > 0 && filled >= budget)
+		stop = NSS_REFILL_STOP_BUDGET;
+
 	if (filled) {
 		dma_wmb();
 		WRITE_ONCE(map->h2n_hlos_index[NSS_H2N_RING_EMPTY_BUF],
@@ -659,6 +671,8 @@ static int nss_refill(struct nss_core *core, int budget)
 		atomic_add(filled, &core->buffers_queued);
 		nss_doorbell(core, NSS_H2N_INTR_EMPTY_BUF);
 	}
+
+	nss_diag_refill_done(&core->diag, src, budget, filled, stop);
 
 	return filled;
 }
@@ -678,13 +692,15 @@ static int nss_poll_sos(struct napi_struct *napi, int budget)
 {
 	struct nss_irq_ctx *ctx = container_of(napi, struct nss_irq_ctx, napi);
 	struct nss_core *core = ctx->core;
+	int filled;
 
 	nss_check_booted(core);
 	/* Every free slot rather than a poll-sized batch. The firmware asks
 	 * when its own pool is low and takes what it needs, so a partial
 	 * answer leaves it short and it has to ask again.
 	 */
-	nss_refill(core, NSS_RING_ENTRIES);
+	filled = nss_refill(core, NSS_RING_ENTRIES, NSS_REFILL_SRC_SOS);
+	nss_diag_sos_poll_done(&core->diag, filled);
 
 	napi_complete(napi);
 	enable_irq(ctx->irq);
@@ -821,7 +837,7 @@ next:
 	 * is refused for want of a buffer. The ceiling is the host's, not the
 	 * firmware's, which takes whatever it is offered.
 	 */
-	nss_refill(core, NSS_RING_ENTRIES);
+	nss_refill(core, NSS_RING_ENTRIES, NSS_REFILL_SRC_N2H);
 
 	if (done < budget) {
 		napi_complete(napi);
@@ -857,6 +873,8 @@ static irqreturn_t nss_isr(int irq, void *data)
 {
 	struct nss_irq_ctx *ctx = data;
 
+	if (ctx->cause == NSS_CAUSE_EMPTY_BUFFER_SOS)
+		nss_diag_note_irq_sos(&ctx->core->diag);
 	disable_irq_nosync(irq);
 	napi_schedule(&ctx->napi);
 
@@ -894,6 +912,7 @@ int nss_rings_start(struct nss_core *core)
 	unsigned int cpu;
 	int i, ret;
 
+	nss_diag_reset(&core->diag);
 	core->ndev = alloc_netdev_dummy(0);
 	if (!core->ndev)
 		return -ENOMEM;
