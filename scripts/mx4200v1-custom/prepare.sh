@@ -58,6 +58,9 @@ if [[ -f files/etc/rc.local ]] &&
 	rm -f files/etc/rc.local
 fi
 chmod 0755 files/etc/uci-defaults/99-mx4200v1-custom
+chmod 0755 files/etc/uci-defaults/98-mx4200v1-openwifi
+chmod 0755 files/etc/init.d/mx4200v1-openwifi
+chmod 0755 files/etc/hotplug.d/ieee80211/90-mx4200v1-openwifi
 if [[ -f files/usr/sbin/mx4dbg-snapshot ]]; then
 	chmod 0755 files/usr/sbin/mx4dbg-snapshot
 fi
@@ -66,4 +69,5 @@ if [[ -f files/etc/init.d/mx4dbg ]]; then
 fi
 mkdir -p files/etc/rc.d
 ln -sfn ../init.d/mx4dbg files/etc/rc.d/S97mx4dbg
+ln -sfn ../init.d/mx4200v1-openwifi files/etc/rc.d/S21mx4200v1-openwifi
 echo "prepare OK: pinned feeds, verified config, overlay copied to files/"

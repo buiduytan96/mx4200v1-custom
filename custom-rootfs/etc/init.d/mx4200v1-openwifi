@@ -1,0 +1,20 @@
+#!/bin/sh /etc/rc.common
+# MX4200v1 fresh-install guest AP apply, after S20network and S19firewall.
+# Late radio detection is handled by the ieee80211 hotplug hook.
+
+START=21
+
+start() {
+	local lib="${MXOW_LIB:-/lib/mx4200v1-openwifi.sh}"
+
+	[ -r "$lib" ] || return 0
+	. "$lib"
+	[ -e "$MXOW_FRESH" ] || return 0
+	mxow_wait_netifd
+	mxow_apply_wireless || true
+	return 0
+}
+
+boot() {
+	start "$@"
+}

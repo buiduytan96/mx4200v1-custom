@@ -1,0 +1,10 @@
+#!/bin/sh
+# Boot UCI-defaults phase: prepare the isolated guest network/DHCP/firewall
+# before S19 services start. Wireless is never touched here.
+lib="${MXOW_LIB:-/lib/mx4200v1-openwifi.sh}"
+[ -r "$lib" ] || {
+	echo "mx4200v1-openwifi: missing $lib" >&2
+	exit 1
+}
+. "$lib"
+mxow_prepare_guest

@@ -159,6 +159,11 @@ def main():
         ("etc/config/uhttpd", False),
         ("etc/config/rpcd", False),
         ("lib/mx4dbg.sh", False),
+        ("lib/mx4200v1-openwifi.sh", False),
+        ("lib/preinit/81_mx4200v1_openwifi", False),
+        ("etc/uci-defaults/98-mx4200v1-openwifi", True),
+        ("etc/init.d/mx4200v1-openwifi", True),
+        ("etc/hotplug.d/ieee80211/90-mx4200v1-openwifi", True),
         ("usr/sbin/mx4dbg-snapshot", True),
         ("etc/rc.local", False),
         ("etc/ssh/sshd_config", False),
@@ -433,6 +438,70 @@ def main():
                "return 0" in itext,
                "mx4dbg init service async launcher missing")
     require_symlink("etc/rc.d/S97mx4dbg", "etc/init.d/mx4dbg", executable=True)
+    require_symlink("etc/rc.d/S21mx4200v1-openwifi",
+                    "etc/init.d/mx4200v1-openwifi", executable=True)
+
+    # Fresh-install open guest WiFi overlay (firmware only; no baked wireless).
+    expect(not os.path.lexists(os.path.join(root, "etc/config/wireless")),
+           "rootfs must not bake /etc/config/wireless; clean boot generates radios")
+    preinit = require_file("lib/preinit/81_mx4200v1_openwifi")
+    if preinit:
+        ptext = open(preinit, encoding="utf-8").read()
+        expect("preinit_main" in ptext and "mx4ow_preinit_mark_fresh" in ptext,
+               "openwifi preinit hook is not registered in preinit_main")
+        expect("linksys,mx4200v1" in ptext and
+               "/sysupgrade.tgz" in ptext and "/tmp/sysupgrade.tar" in ptext,
+               "openwifi preinit hook lacks board/restore guards")
+        expect("for cfg in network system wireless" in ptext and
+               'MXOW_FRESH:-/tmp/mx4200v1_openwifi_fresh' in ptext,
+               "openwifi preinit hook lacks clean-config /tmp marker guards")
+    owlib = require_file("lib/mx4200v1-openwifi.sh")
+    if owlib:
+        otext = open(owlib, encoding="utf-8").read()
+        for marker in [
+            "mxow_prepare_guest", "mxow_apply_wireless",
+            "br-mxguest", "192.168.77.1/24",
+            "firewall.mxguest_block_private.proto=all",
+            "firewall.mxguest_block_ipv6.proto=all",
+            "mxow_add_list firewall.mxguest.network mxguest",
+            "mxow_add_list firewall.mxguest.device",
+            "wireless.mxguest_2g=wifi-iface",
+            "wireless.mxguest_5g_low=wifi-iface",
+            "wireless.mxguest_5g_high=wifi-iface",
+            "wireless.$c2g.channel=1",
+            "wireless.$c5low.channel=36",
+            "wireless.$c5high.channel=149",
+            "wireless.$c2g.htmode=HE20",
+            "wireless.$c5low.htmode=HE80",
+            "wireless.$c5high.htmode=HE80",
+            "wireless.mxguest_2g.isolate=1",
+            "wireless.mxguest_2g.bridge_isolate=1",
+            "wireless.mxguest_5g_low.isolate=1",
+            "wireless.mxguest_5g_low.bridge_isolate=1",
+            "wireless.mxguest_5g_high.isolate=1",
+            "wireless.mxguest_5g_high.bridge_isolate=1",
+            "firewall.mxguest_wan.family=ipv4",
+            "input_mxguest", "forward_mxguest",
+        ]:
+            expect(marker in otext, f"openwifi library missing {marker!r}")
+        expect("mode=sta" not in otext and "mode=mesh" not in otext,
+               "openwifi library must not configure STA/mesh")
+    ode = require_file("etc/uci-defaults/98-mx4200v1-openwifi")
+    if ode:
+        expect("mxow_prepare_guest" in open(ode, encoding="utf-8").read(),
+               "openwifi uci-defaults does not run guest preparation")
+    oinit = require_file("etc/init.d/mx4200v1-openwifi")
+    if oinit:
+        itext = open(oinit, encoding="utf-8").read()
+        expect("START=21" in itext and "mxow_apply_wireless" in itext and
+               "mxow_wait_netifd" in itext and "boot()" in itext,
+               "openwifi S21 init service incomplete")
+    ohot = require_file("etc/hotplug.d/ieee80211/90-mx4200v1-openwifi")
+    if ohot:
+        htext = open(ohot, encoding="utf-8").read()
+        expect('ACTION:-' in htext and '"add"' in htext and
+               "mxow_apply_wireless" in htext,
+               "openwifi hotplug hook incomplete")
 
     if errors:
         print("rootfs verification FAILED:", file=sys.stderr)

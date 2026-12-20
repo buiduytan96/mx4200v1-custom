@@ -1,0 +1,30 @@
+#!/bin/sh
+# MX4200v1 fresh-boot origin marker. Sourced after 80_mount_root (which has
+# already restored a sysupgrade backup) and runs before 82_config_generate
+# creates clean-install configs. Fail closed: only a clean boot of the exact
+# board gets the boot-local /tmp marker.
+
+mx4ow_preinit_mark_fresh() {
+	local fresh="${MXOW_FRESH:-/tmp/mx4200v1_openwifi_fresh}"
+	local sysinfo="${MXOW_SYSINFO:-/tmp/sysinfo}"
+	local confdir="${MXOW_CONFIG_DIR:-/etc/config}"
+	local restore_tgz="${MXOW_RESTORE_TGZ:-/sysupgrade.tgz}"
+	local restore_tar="${MXOW_RESTORE_TAR:-/tmp/sysupgrade.tar}"
+	local cfg board
+
+	rm -f "$fresh" 2>/dev/null || true
+	board=$(cat "$sysinfo/board_name" 2>/dev/null)
+	[ "$board" = "linksys,mx4200v1" ] || return 0
+	[ ! -e "$restore_tgz" ] && [ ! -e "$restore_tar" ] || return 0
+	for cfg in network system wireless; do
+		[ ! -e "$confdir/$cfg" ] || return 0
+	done
+	( umask 077; printf 'fresh\n' > "$fresh" ) 2>/dev/null || {
+		rm -f "$fresh" 2>/dev/null || true
+		return 0
+	}
+	[ -s "$fresh" ] || rm -f "$fresh" 2>/dev/null || true
+	return 0
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main mx4ow_preinit_mark_fresh

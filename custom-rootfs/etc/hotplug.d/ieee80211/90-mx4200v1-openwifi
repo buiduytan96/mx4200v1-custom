@@ -1,0 +1,11 @@
+#!/bin/sh
+# Apply the one-time fresh-install guest wireless config after the stock
+# 10-wifi-detect hotplug has generated the newly detected radio sections.
+
+[ "${ACTION:-}" = "add" ] || exit 0
+[ -e "${MXOW_FRESH:-/tmp/mx4200v1_openwifi_fresh}" ] || exit 0
+lib="${MXOW_LIB:-/lib/mx4200v1-openwifi.sh}"
+[ -r "$lib" ] || exit 0
+. "$lib"
+mxow_apply_wireless || true
+exit 0

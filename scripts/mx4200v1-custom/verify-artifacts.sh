@@ -205,6 +205,15 @@ cmp -s "$tmp/rootfs/lib/upgrade/platform.sh" "$ROOT/target/linux/qualcommax/ipq8
 	fail "debug overlay must not ship etc/rc.local"
 cmp -s "$tmp/rootfs/etc/init.d/mx4dbg" "$ROOT/custom-rootfs/etc/init.d/mx4dbg" ||
 	fail "rootfs mx4dbg init service does not match overlay source"
+for rel in \
+	lib/mx4200v1-openwifi.sh \
+	lib/preinit/81_mx4200v1_openwifi \
+	etc/uci-defaults/98-mx4200v1-openwifi \
+	etc/init.d/mx4200v1-openwifi \
+	etc/hotplug.d/ieee80211/90-mx4200v1-openwifi; do
+	cmp -s "$tmp/rootfs/$rel" "$ROOT/custom-rootfs/$rel" ||
+		fail "rootfs $rel does not match overlay source"
+done
 python3 "$ROOT/scripts/mx4200v1-custom/verify-rootfs.py" "$tmp/rootfs" "$metadata_revision"
 
 # Offline tests for overlay/verifier consistency, UCI comments, upgrade and nss-wifi.
