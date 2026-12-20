@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Offline unit + wiring checks for the NSS diagnostic counters.
+# Offline tests for NSS SOS/refill diagnostic counters:
+# 1) shared header unit test (schema v2, helper logic)
+# 2) harness compiling the real nss_refill(), nss_poll_sos() and the real
+#    nss_poll_n2h() refill call extracted from nss_ring.c with safe stubs
+# 3) mutation swap: swap SOS/N2H caller sources and require the harness to fail
 set -euo pipefail
 ROOT=$(cd "$(dirname -- "$0")/../../.." && pwd)
 SRC="$ROOT/package/kernel/nss-wifi-drv/src"
+TESTS="$ROOT/scripts/mx4200v1-custom/tests"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -10,9 +15,37 @@ CC_BIN="${CC:-cc}"
 command -v "$CC_BIN" >/dev/null 2>&1 || { echo "NSS-DIAG MOCK FAILED: C compiler missing" >&2; exit 1; }
 
 "$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -pthread \
-	-I"$SRC" "$ROOT/scripts/mx4200v1-custom/tests/nss_diag_test.c" \
-	-o "$TMP/nss_diag_test"
+	-I"$SRC" "$TESTS/nss_diag_test.c" -o "$TMP/nss_diag_test"
 "$TMP/nss_diag_test"
+
+build_harness() {
+	local src="$1" out="$2"
+	local dir
+	dir=$(mktemp -d "$TMP/harness.XXXXXX")
+	python3 "$TESTS/nss_refill_extract.py" extract "$src" "$dir/nss_refill_generated.h"
+	"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+		-Wno-sign-compare -I"$dir" -I"$SRC" \
+		"$TESTS/nss_refill_harness.c" -o "$out"
+}
+
+build_harness "$SRC/nss_ring.c" "$TMP/nss_refill_harness"
+"$TMP/nss_refill_harness"
+
+# Mutation: swap the two caller source arguments only; compile/run real
+# extracted callers and require failure.
+mkdir -p "$TMP/mut"
+python3 "$TESTS/nss_refill_extract.py" mutate-swap "$SRC/nss_ring.c" "$TMP/mut/nss_ring.c"
+build_harness "$TMP/mut/nss_ring.c" "$TMP/nss_refill_harness_mut"
+set +e
+"$TMP/nss_refill_harness_mut" > "$TMP/mut.log" 2>&1
+mut_rc=$?
+set -e
+if [ "$mut_rc" -eq 0 ] || ! grep -q 'HARNESS FAIL' "$TMP/mut.log"; then
+	echo "NSS-DIAG MOCK FAILED: caller SOS/N2H swap was not caught (rc=$mut_rc)" >&2
+	cat "$TMP/mut.log" >&2
+	exit 1
+fi
+echo "NSS-DIAG MUTATION OK: swapped SOS/N2H refill callers caught (rc=$mut_rc)"
 
 need() {
 	local pattern="$1" file="$2" label="$3"
@@ -22,23 +55,30 @@ need() {
 	}
 }
 need '#include "nss_diag.h"' "$SRC/nss_drv.h" "diag header include"
-need 'struct nss_diag diag;' "$SRC/nss_drv.h" "per-core diag state"
+need '#define NSS_RING_ENTRIES	128' "$SRC/nss_drv.h" "actual ring entries 128"
+need '#define NSS_RING_USABLE_ENTRIES	(NSS_RING_ENTRIES - 1)' "$SRC/nss_drv.h" "usable ring capacity"
+need 'struct nss_diag diag __aligned(64);' "$SRC/nss_drv.h" "aligned per-core diag state"
+need 'nss_diag_refill_target' "$SRC/nss_diag.h" "target min(budget, ring usable)"
+need 'snapshot_valid' "$SRC/nss_diag.h" "snapshot reset/validity guard"
 need 'nss_diag_note_irq_sos' "$SRC/nss_ring.c" "SOS IRQ counter"
 need 'nss_diag_sos_poll_done' "$SRC/nss_ring.c" "SOS poll counter"
 need 'nss_diag_refill_done' "$SRC/nss_ring.c" "refill outcome counter"
+need 'NSS_RING_USABLE_ENTRIES' "$SRC/nss_ring.c" "refill target capacity argument"
 need 'nss_diag_reset' "$SRC/nss_ring.c" "ring-start counter reset"
 need 'NSS_REFILL_SRC_SOS' "$SRC/nss_ring.c" "SOS refill source"
 need 'NSS_REFILL_SRC_N2H' "$SRC/nss_ring.c" "N2H refill source"
-for r in CAP RING_FULL ALLOC_FAIL MAP_FAIL LENT_FAIL OTHER; do
+for r in CAP RING_FULL ALLOC_FAIL MAP_FAIL LENT_FAIL OTHER BUDGET; do
 	need "NSS_REFILL_STOP_$r" "$SRC/nss_ring.c" "refill stop $r"
 done
-need 'debugfs_create_file("diag", 0400' "$SRC/nss_core.c" "read-only diag debugfs file"
+need 'diag_file = debugfs_create_file("diag", 0400' "$SRC/nss_core.c" "read-only diag debugfs file"
+need 'if (!IS_ERR_OR_NULL(diag_file))' "$SRC/nss_core.c" "debugfs success check"
+need 'MX4DBG evt=NSS_DIAG result=ok file=diag' "$SRC/nss_core.c" "diag success marker"
+need 'MX4DBG evt=NSS_DIAG result=fail file=diag' "$SRC/nss_core.c" "diag failure marker"
 need 'DEFINE_SHOW_ATTRIBUTE(nss_diag)' "$SRC/nss_core.c" "read-only diag show handler"
 need 'nss_diag_emit' "$SRC/nss_core.c" "diag emitter"
-need 'MX4DBG evt=NSS_DIAG' "$SRC/nss_core.c" "compiled diag marker"
 # No per-IRQ/buffer printk added beside the existing ratelimited refill failure lines.
 ! grep -qE 'pr_(info|err|warn).*nss_diag_(refill_done|sos_poll_done|note_irq_sos)' "$SRC/nss_ring.c" || {
 	echo "NSS-DIAG MOCK FAILED: printk on counter hot path" >&2
 	exit 1
 }
-echo "NSS-DIAG MOCK OK: real header logic full/partial/zero/fails/sources/large/concurrency; driver wiring and read-only debugfs marker"
+echo "NSS-DIAG MOCK OK: real nss_refill harness (ring128/usable127, wrap, cap, zero, partial fail, full127/budget, sources, swap mutation), schema v2, debugfs success check"

@@ -1,4 +1,4 @@
-/* Offline unit test for the shared NSS diagnostic counter logic. */
+/* Offline unit test for the shared NSS diagnostic counter logic (schema v2). */
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -29,42 +29,33 @@ static inline void atomic64_add(long long i, atomic64_t *v)
 #include "nss_diag.h"
 
 #define CAP 16384
-struct capture {
-	char buf[CAP];
-	size_t len;
-};
+#define RING_CAP 127
+struct capture { char buf[CAP]; size_t len; };
 
 static const char *const expected_keys[] = {
-	"diag_version",
-	"irq_sos",
-	"sos_polls",
-	"sos_polls_zero",
-	"sos_zero_cap",
-	"sos_zero_ring_full",
-	"sos_zero_alloc_fail",
-	"sos_zero_map_fail",
-	"sos_zero_lent_fail",
-	"sos_zero_other",
-	"refill_calls_sos",
-	"refill_calls_n2h",
-	"refill_posted_total",
-	"refill_posted_sos",
-	"refill_posted_n2h",
-	"refill_full_sos",
-	"refill_full_n2h",
-	"refill_partial_sos",
-	"refill_partial_n2h",
-	"refill_zero_sos",
-	"refill_zero_n2h",
-	"refill_fail_alloc_sos",
-	"refill_fail_alloc_n2h",
-	"refill_fail_map_sos",
-	"refill_fail_map_n2h",
-	"refill_fail_lent_sos",
-	"refill_fail_lent_n2h",
+	"diag_version", "snapshot_valid", "snapshot_seq", "irq_sos",
+	"sos_polls", "sos_polls_zero",
+	"sos_zero_cap", "sos_zero_ring_full", "sos_zero_alloc_fail",
+	"sos_zero_map_fail", "sos_zero_lent_fail", "sos_zero_other",
+	"refill_calls_sos", "refill_calls_n2h",
+	"refill_posted_total", "refill_posted_sos", "refill_posted_n2h",
+	"refill_full_sos", "refill_full_n2h",
+	"refill_full_budget_sos", "refill_full_budget_n2h",
+	"refill_full_ring_sos", "refill_full_ring_n2h",
+	"refill_full_other_sos", "refill_full_other_n2h",
+	"refill_partial_sos", "refill_partial_n2h",
+	"refill_partial_ring_sos", "refill_partial_ring_n2h",
+	"refill_partial_cap_sos", "refill_partial_cap_n2h",
+	"refill_partial_alloc_fail_sos", "refill_partial_alloc_fail_n2h",
+	"refill_partial_map_fail_sos", "refill_partial_map_fail_n2h",
+	"refill_partial_lent_fail_sos", "refill_partial_lent_fail_n2h",
+	"refill_partial_other_sos", "refill_partial_other_n2h",
+	"refill_zero_sos", "refill_zero_n2h",
+	"refill_fail_alloc_sos", "refill_fail_alloc_n2h",
+	"refill_fail_map_sos", "refill_fail_map_n2h",
+	"refill_fail_lent_sos", "refill_fail_lent_n2h",
 };
 #define NKEYS ((int)(sizeof(expected_keys) / sizeof(expected_keys[0])))
-
 static int failures;
 
 static void fail(const char *name, const char *msg)
@@ -72,8 +63,7 @@ static void fail(const char *name, const char *msg)
 	fprintf(stderr, "FAIL [%s]: %s\n", name, msg);
 	failures++;
 }
-
-static void capture_emit(void *ctx, const char *key, u64 value)
+static void emit_cb(void *ctx, const char *key, u64 value)
 {
 	struct capture *c = ctx;
 	int n;
@@ -85,14 +75,12 @@ static void capture_emit(void *ctx, const char *key, u64 value)
 		exit(2);
 	c->len += (size_t)n;
 }
-
 static void render(struct nss_diag *d, struct capture *c)
 {
 	memset(c, 0, sizeof(*c));
-	nss_diag_emit(d, capture_emit, c);
+	nss_diag_emit(d, emit_cb, c);
 }
-
-static int key_value(const struct capture *c, const char *key, u64 *out)
+static int get_val(const struct capture *c, const char *key, u64 *out)
 {
 	size_t klen = strlen(key);
 	const char *p = c->buf;
@@ -110,7 +98,6 @@ static int key_value(const struct capture *c, const char *key, u64 *out)
 	}
 	return 0;
 }
-
 static void check_schema(const struct capture *c, const char *name)
 {
 	const char *p = c->buf;
@@ -129,242 +116,246 @@ static void check_schema(const struct capture *c, const char *name)
 		}
 		for (q = p + klen + 1; q < nl; q++) {
 			if (*q < '0' || *q > '9') {
-				fail(name, "non-decimal data in diag output");
+				fail(name, "non-decimal data in output");
 				return;
 			}
 		}
 		p = nl + 1;
 	}
 	if (*p != 0)
-		fail(name, "extra lines in diag output");
+		fail(name, "extra lines in output");
 	if (strstr(c->buf, "0x") || strstr(c->buf, "(nil)") ||
 	    strstr(c->buf, "ptr"))
-		fail(name, "pointer-like data in diag output");
+		fail(name, "pointer-like data in output");
 }
-
 static void expect_val(const struct capture *c, const char *name,
 		       const char *key, u64 want)
 {
 	u64 got = 0;
-	char msg[160];
+	char msg[192];
 
-	if (!key_value(c, key, &got) || got != want) {
+	if (!get_val(c, key, &got) || got != want) {
 		snprintf(msg, sizeof(msg), "%s got %llu want %llu",
 			 key, got, want);
 		fail(name, msg);
 	}
 }
-
-static void expect_zero_except(const struct capture *c, const char *name,
-			       const char *except, u64 except_val)
+static void expect_zero_all(const struct capture *c, const char *name)
 {
 	int i;
 
-	for (i = 1; i < NKEYS; i++) {
-		u64 want = strcmp(expected_keys[i], except) == 0 ? except_val : 0;
-		expect_val(c, name, expected_keys[i], want);
-	}
+	expect_val(c, name, "diag_version", 2);
+	expect_val(c, name, "snapshot_valid", 1);
+	for (i = 3; i < NKEYS; i++)
+		expect_val(c, name, expected_keys[i], 0);
+}
+static void call(struct nss_diag *d, enum nss_refill_src src,
+		 int budget, int filled, enum nss_refill_stop stop)
+{
+	nss_diag_refill_done(d, src, budget, filled, stop, RING_CAP);
 }
 
-struct thread_arg {
-	struct nss_diag *d;
-	int iters;
-};
-
-static void *diag_worker(void *arg)
+struct thread_arg { struct nss_diag *d; int iters; };
+static void *worker(void *arg)
 {
 	struct thread_arg *a = arg;
 	int i;
 
 	for (i = 0; i < a->iters; i++) {
+		call(a->d, NSS_REFILL_SRC_SOS, 128, 127,
+		     NSS_REFILL_STOP_RING_FULL);
+		nss_diag_sos_poll_done(a->d, 127);
 		nss_diag_note_irq_sos(a->d);
-		nss_diag_refill_done(a->d, NSS_REFILL_SRC_SOS, 128, 128,
-				     NSS_REFILL_STOP_BUDGET);
-		nss_diag_sos_poll_done(a->d, 128);
 	}
 	return NULL;
 }
 
-static void case_reset_and_no_reset_on_read(void)
+static void case_reset_read_schema(void)
 {
 	struct nss_diag d;
 	struct capture a, b;
-	u64 v;
 
 	nss_diag_reset(&d);
 	render(&d, &a);
 	check_schema(&a, "reset");
-	expect_val(&a, "reset", "diag_version", 1);
-	expect_zero_except(&a, "reset", "diag_version", 1);
+	expect_zero_all(&a, "reset");
+	expect_val(&a, "reset", "snapshot_seq", 2);
 	render(&d, &b);
 	if (a.len != b.len || memcmp(a.buf, b.buf, a.len) != 0)
 		fail("reset", "reading changed output");
-
-	nss_diag_note_irq_sos(&d);
+	call(&d, NSS_REFILL_SRC_SOS, 3, 3, NSS_REFILL_STOP_BUDGET);
 	render(&d, &a);
 	render(&d, &b);
-	expect_val(&a, "no-reset-read", "irq_sos", 1);
 	if (a.len != b.len || memcmp(a.buf, b.buf, a.len) != 0)
-		fail("no-reset-read", "second read reset/changed counters");
-	(void)v;
+		fail("no-reset", "second read changed counters");
+	nss_diag_reset(&d);
+	render(&d, &a);
+	expect_zero_all(&a, "reset2");
+	expect_val(&a, "reset2", "snapshot_seq", 4);
 }
 
-static void case_full(void)
+static void case_full_budget_and_ring(void)
 {
 	struct nss_diag d;
 	struct capture c;
 
 	nss_diag_reset(&d);
-	nss_diag_note_irq_sos(&d);
-	nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, 128, 128,
-			     NSS_REFILL_STOP_BUDGET);
-	nss_diag_sos_poll_done(&d, 128);
+	call(&d, NSS_REFILL_SRC_SOS, 3, 3, NSS_REFILL_STOP_BUDGET);
+	nss_diag_sos_poll_done(&d, 3);
 	render(&d, &c);
-	check_schema(&c, "full");
-	expect_val(&c, "full", "irq_sos", 1);
-	expect_val(&c, "full", "sos_polls", 1);
-	expect_val(&c, "full", "sos_polls_zero", 0);
-	expect_val(&c, "full", "refill_calls_sos", 1);
-	expect_val(&c, "full", "refill_posted_sos", 128);
-	expect_val(&c, "full", "refill_posted_total", 128);
-	expect_val(&c, "full", "refill_full_sos", 1);
-	expect_val(&c, "full", "refill_partial_sos", 0);
-	expect_val(&c, "full", "refill_zero_sos", 0);
-	expect_val(&c, "full", "refill_fail_alloc_sos", 0);
-	expect_val(&c, "full", "refill_fail_map_sos", 0);
-	expect_val(&c, "full", "refill_fail_lent_sos", 0);
+	check_schema(&c, "full-budget");
+	expect_val(&c, "full-budget", "refill_calls_sos", 1);
+	expect_val(&c, "full-budget", "refill_posted_sos", 3);
+	expect_val(&c, "full-budget", "refill_posted_total", 3);
+	expect_val(&c, "full-budget", "refill_full_sos", 1);
+	expect_val(&c, "full-budget", "refill_full_budget_sos", 1);
+	expect_val(&c, "full-budget", "refill_full_ring_sos", 0);
+	expect_val(&c, "full-budget", "refill_full_other_sos", 0);
+	expect_val(&c, "full-budget", "refill_partial_sos", 0);
+	expect_val(&c, "full-budget", "refill_zero_sos", 0);
+	expect_val(&c, "full-budget", "sos_polls", 1);
+	expect_val(&c, "full-budget", "sos_polls_zero", 0);
+
+	nss_diag_reset(&d);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 127, NSS_REFILL_STOP_RING_FULL);
+	nss_diag_sos_poll_done(&d, 127);
+	render(&d, &c);
+	expect_val(&c, "full-ring", "refill_posted_sos", 127);
+	expect_val(&c, "full-ring", "refill_full_sos", 1);
+	expect_val(&c, "full-ring", "refill_full_ring_sos", 1);
+	expect_val(&c, "full-ring", "refill_full_budget_sos", 0);
+	expect_val(&c, "full-ring", "refill_partial_sos", 0);
+	expect_val(&c, "full-ring", "refill_zero_sos", 0);
+
+	nss_diag_reset(&d);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 127, NSS_REFILL_STOP_CAP);
+	render(&d, &c);
+	expect_val(&c, "full-other", "refill_full_sos", 1);
+	expect_val(&c, "full-other", "refill_full_other_sos", 1);
+	expect_val(&c, "full-other", "refill_full_ring_sos", 0);
 }
 
-static void case_partial_cap_and_partial_fail(void)
+static void case_partial_reasons(void)
 {
 	struct nss_diag d;
 	struct capture c;
 
 	nss_diag_reset(&d);
-	nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, 128, 64,
-			     NSS_REFILL_STOP_CAP);
-	nss_diag_sos_poll_done(&d, 64);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 12, NSS_REFILL_STOP_RING_FULL);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 5, NSS_REFILL_STOP_CAP);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 3, NSS_REFILL_STOP_ALLOC_FAIL);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 2, NSS_REFILL_STOP_MAP_FAIL);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 1, NSS_REFILL_STOP_LENT_FAIL);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 4, NSS_REFILL_STOP_OTHER);
 	render(&d, &c);
-	expect_val(&c, "partial-cap", "refill_partial_sos", 1);
-	expect_val(&c, "partial-cap", "refill_full_sos", 0);
-	expect_val(&c, "partial-cap", "refill_zero_sos", 0);
-	expect_val(&c, "partial-cap", "refill_posted_sos", 64);
-	expect_val(&c, "partial-cap", "refill_posted_total", 64);
-	expect_val(&c, "partial-cap", "sos_polls", 1);
-	expect_val(&c, "partial-cap", "sos_polls_zero", 0);
-	expect_val(&c, "partial-cap", "sos_zero_cap", 0);
-	expect_val(&c, "partial-cap", "refill_fail_alloc_sos", 0);
-
-	nss_diag_reset(&d);
-	nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, 128, 10,
-			     NSS_REFILL_STOP_ALLOC_FAIL);
-	nss_diag_sos_poll_done(&d, 10);
-	render(&d, &c);
-	expect_val(&c, "partial-fail", "refill_partial_sos", 1);
-	expect_val(&c, "partial-fail", "refill_fail_alloc_sos", 1);
-	expect_val(&c, "partial-fail", "refill_zero_sos", 0);
-	expect_val(&c, "partial-fail", "sos_zero_alloc_fail", 0);
-	expect_val(&c, "partial-fail", "refill_posted_sos", 10);
+	check_schema(&c, "partial");
+	expect_val(&c, "partial", "refill_calls_sos", 6);
+	expect_val(&c, "partial", "refill_posted_sos", 27);
+	expect_val(&c, "partial", "refill_partial_sos", 6);
+	expect_val(&c, "partial", "refill_partial_ring_sos", 1);
+	expect_val(&c, "partial", "refill_partial_cap_sos", 1);
+	expect_val(&c, "partial", "refill_partial_alloc_fail_sos", 1);
+	expect_val(&c, "partial", "refill_partial_map_fail_sos", 1);
+	expect_val(&c, "partial", "refill_partial_lent_fail_sos", 1);
+	expect_val(&c, "partial", "refill_partial_other_sos", 1);
+	expect_val(&c, "partial", "refill_full_sos", 0);
+	expect_val(&c, "partial", "refill_zero_sos", 0);
+	expect_val(&c, "partial", "refill_fail_alloc_sos", 1);
+	expect_val(&c, "partial", "refill_fail_map_sos", 1);
+	expect_val(&c, "partial", "refill_fail_lent_sos", 1);
+	expect_val(&c, "partial", "sos_zero_alloc_fail", 0);
 }
 
-static void case_zero_reason(const char *name, enum nss_refill_stop stop,
-			     const char *reason_key, const char *fail_key)
+static void case_zero_reasons_sos(void)
 {
 	struct nss_diag d;
 	struct capture c;
 
 	nss_diag_reset(&d);
-	nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, 128, 0, stop);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_CAP);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_RING_FULL);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_ALLOC_FAIL);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_MAP_FAIL);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_LENT_FAIL);
+	call(&d, NSS_REFILL_SRC_SOS, 0, 0, NSS_REFILL_STOP_OTHER);
 	nss_diag_sos_poll_done(&d, 0);
 	render(&d, &c);
-	check_schema(&c, name);
-	expect_val(&c, name, "irq_sos", 0);
-	expect_val(&c, name, "sos_polls", 1);
-	expect_val(&c, name, "sos_polls_zero", 1);
-	expect_val(&c, name, "refill_calls_sos", 1);
-	expect_val(&c, name, "refill_posted_sos", 0);
-	expect_val(&c, name, "refill_posted_total", 0);
-	expect_val(&c, name, "refill_full_sos", 0);
-	expect_val(&c, name, "refill_partial_sos", 0);
-	expect_val(&c, name, "refill_zero_sos", 1);
-	expect_val(&c, name, reason_key, 1);
-	if (fail_key)
-		expect_val(&c, name, fail_key, 1);
-	else
-		expect_val(&c, name, "refill_fail_alloc_sos", 0);
+	check_schema(&c, "zero");
+	expect_val(&c, "zero", "refill_calls_sos", 6);
+	expect_val(&c, "zero", "refill_zero_sos", 6);
+	expect_val(&c, "zero", "sos_polls_zero", 6);
+	expect_val(&c, "zero", "sos_zero_cap", 1);
+	expect_val(&c, "zero", "sos_zero_ring_full", 1);
+	expect_val(&c, "zero", "sos_zero_alloc_fail", 1);
+	expect_val(&c, "zero", "sos_zero_map_fail", 1);
+	expect_val(&c, "zero", "sos_zero_lent_fail", 1);
+	expect_val(&c, "zero", "sos_zero_other", 1);
+	expect_val(&c, "zero", "refill_partial_sos", 0);
+	expect_val(&c, "zero", "refill_full_sos", 0);
+	expect_val(&c, "zero", "refill_fail_alloc_sos", 1);
+	expect_val(&c, "zero", "refill_fail_map_sos", 1);
+	expect_val(&c, "zero", "refill_fail_lent_sos", 1);
+	expect_val(&c, "zero", "sos_polls", 1);
 }
 
-static void case_source_separation(void)
+static void case_sources(void)
 {
 	struct nss_diag d;
 	struct capture c;
 
 	nss_diag_reset(&d);
-	nss_diag_refill_done(&d, NSS_REFILL_SRC_N2H, 128, 128,
-			     NSS_REFILL_STOP_BUDGET);
-	nss_diag_refill_done(&d, NSS_REFILL_SRC_N2H, 128, 0,
-			     NSS_REFILL_STOP_RING_FULL);
-	nss_diag_refill_done(&d, NSS_REFILL_SRC_N2H, 128, 50,
-			     NSS_REFILL_STOP_ALLOC_FAIL);
-	nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, 128, 0,
-			     NSS_REFILL_STOP_CAP);
+	call(&d, NSS_REFILL_SRC_N2H, 128, 127, NSS_REFILL_STOP_RING_FULL);
+	call(&d, NSS_REFILL_SRC_N2H, 128, 50, NSS_REFILL_STOP_ALLOC_FAIL);
+	call(&d, NSS_REFILL_SRC_N2H, 128, 0, NSS_REFILL_STOP_CAP);
+	call(&d, NSS_REFILL_SRC_SOS, 128, 0, NSS_REFILL_STOP_CAP);
 	nss_diag_sos_poll_done(&d, 0);
 	render(&d, &c);
 	check_schema(&c, "sources");
-	expect_val(&c, "sources", "irq_sos", 0);
-	expect_val(&c, "sources", "sos_polls", 1);
-	expect_val(&c, "sources", "sos_polls_zero", 1);
-	expect_val(&c, "sources", "sos_zero_cap", 1);
-	expect_val(&c, "sources", "sos_zero_ring_full", 0);
-	expect_val(&c, "sources", "sos_zero_alloc_fail", 0);
 	expect_val(&c, "sources", "refill_calls_sos", 1);
 	expect_val(&c, "sources", "refill_calls_n2h", 3);
 	expect_val(&c, "sources", "refill_posted_sos", 0);
-	expect_val(&c, "sources", "refill_posted_n2h", 178);
-	expect_val(&c, "sources", "refill_posted_total", 178);
-	expect_val(&c, "sources", "refill_full_sos", 0);
-	expect_val(&c, "sources", "refill_full_n2h", 1);
-	expect_val(&c, "sources", "refill_partial_sos", 0);
-	expect_val(&c, "sources", "refill_partial_n2h", 1);
+	expect_val(&c, "sources", "refill_posted_n2h", 177);
+	expect_val(&c, "sources", "refill_posted_total", 177);
+	expect_val(&c, "sources", "refill_full_ring_n2h", 1);
+	expect_val(&c, "sources", "refill_full_ring_sos", 0);
+	expect_val(&c, "sources", "refill_partial_alloc_fail_n2h", 1);
+	expect_val(&c, "sources", "refill_partial_alloc_fail_sos", 0);
 	expect_val(&c, "sources", "refill_zero_sos", 1);
+	expect_val(&c, "sources", "sos_zero_cap", 1);
 	expect_val(&c, "sources", "refill_zero_n2h", 1);
-	expect_val(&c, "sources", "refill_fail_alloc_sos", 0);
+	expect_val(&c, "sources", "sos_polls", 1);
+	expect_val(&c, "sources", "sos_polls_zero", 1);
 	expect_val(&c, "sources", "refill_fail_alloc_n2h", 1);
-	expect_val(&c, "sources", "refill_fail_map_sos", 0);
-	expect_val(&c, "sources", "refill_fail_lent_sos", 0);
+	expect_val(&c, "sources", "refill_fail_alloc_sos", 0);
 }
 
-static void case_large_values(void)
-{
-	struct nss_diag d;
-	struct capture c;
-	u64 want = 3ULL * 2147483647ULL;
-
-	nss_diag_reset(&d);
-	for (int i = 0; i < 3; i++)
-		nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, INT_MAX,
-				     INT_MAX, NSS_REFILL_STOP_BUDGET);
-	render(&d, &c);
-	check_schema(&c, "large");
-	expect_val(&c, "large", "refill_calls_sos", 3);
-	expect_val(&c, "large", "refill_full_sos", 3);
-	expect_val(&c, "large", "refill_posted_sos", want);
-	expect_val(&c, "large", "refill_posted_total", want);
-	if (want <= 0xffffffffULL)
-		fail("large", "test value is not beyond 32 bits");
-}
-
-static void case_concurrency(void)
+static void case_large_and_concurrency(void)
 {
 	struct nss_diag d;
 	struct capture c;
 	pthread_t th[4];
 	struct thread_arg arg = { .d = &d, .iters = 25000 };
 	u64 calls = 4ULL * arg.iters;
+	u64 want = 3ULL * (u64)INT_MAX;
+
+	nss_diag_reset(&d);
+	for (int i = 0; i < 3; i++)
+		nss_diag_refill_done(&d, NSS_REFILL_SRC_SOS, INT_MAX,
+				     INT_MAX, NSS_REFILL_STOP_BUDGET,
+				     INT_MAX);
+	render(&d, &c);
+	check_schema(&c, "large");
+	expect_val(&c, "large", "refill_calls_sos", 3);
+	expect_val(&c, "large", "refill_full_sos", 3);
+	expect_val(&c, "large", "refill_full_budget_sos", 3);
+	expect_val(&c, "large", "refill_posted_sos", want);
+	expect_val(&c, "large", "refill_posted_total", want);
+	if (want <= 0xffffffffULL)
+		fail("large", "test value is not beyond 32 bits");
 
 	nss_diag_reset(&d);
 	for (int i = 0; i < 4; i++)
-		if (pthread_create(&th[i], NULL, diag_worker, &arg) != 0) {
+		if (pthread_create(&th[i], NULL, worker, &arg) != 0) {
 			fail("concurrency", "pthread_create failed");
 			return;
 		}
@@ -372,40 +363,29 @@ static void case_concurrency(void)
 		pthread_join(th[i], NULL);
 	render(&d, &c);
 	check_schema(&c, "concurrency");
-	expect_val(&c, "concurrency", "irq_sos", calls);
+	expect_val(&c, "concurrency", "refill_calls_sos", calls);
+	expect_val(&c, "concurrency", "refill_posted_sos", calls * 127ULL);
+	expect_val(&c, "concurrency", "refill_posted_total", calls * 127ULL);
+	expect_val(&c, "concurrency", "refill_full_ring_sos", calls);
+	expect_val(&c, "concurrency", "refill_partial_sos", 0);
 	expect_val(&c, "concurrency", "sos_polls", calls);
 	expect_val(&c, "concurrency", "sos_polls_zero", 0);
-	expect_val(&c, "concurrency", "refill_calls_sos", calls);
-	expect_val(&c, "concurrency", "refill_posted_sos", calls * 128ULL);
-	expect_val(&c, "concurrency", "refill_posted_total", calls * 128ULL);
-	expect_val(&c, "concurrency", "refill_full_sos", calls);
+	expect_val(&c, "concurrency", "irq_sos", calls);
 	expect_val(&c, "concurrency", "refill_calls_n2h", 0);
 }
 
 int main(void)
 {
-	case_reset_and_no_reset_on_read();
-	case_full();
-	case_partial_cap_and_partial_fail();
-	case_zero_reason("zero-cap", NSS_REFILL_STOP_CAP, "sos_zero_cap", NULL);
-	case_zero_reason("zero-ring-full", NSS_REFILL_STOP_RING_FULL,
-			 "sos_zero_ring_full", NULL);
-	case_zero_reason("zero-alloc-fail", NSS_REFILL_STOP_ALLOC_FAIL,
-			 "sos_zero_alloc_fail", "refill_fail_alloc_sos");
-	case_zero_reason("zero-map-fail", NSS_REFILL_STOP_MAP_FAIL,
-			 "sos_zero_map_fail", "refill_fail_map_sos");
-	case_zero_reason("zero-lent-fail", NSS_REFILL_STOP_LENT_FAIL,
-			 "sos_zero_lent_fail", "refill_fail_lent_sos");
-	case_zero_reason("zero-other", NSS_REFILL_STOP_OTHER,
-			 "sos_zero_other", NULL);
-	case_source_separation();
-	case_large_values();
-	case_concurrency();
-
+	case_reset_read_schema();
+	case_full_budget_and_ring();
+	case_partial_reasons();
+	case_zero_reasons_sos();
+	case_sources();
+	case_large_and_concurrency();
 	if (failures) {
 		fprintf(stderr, "NSS-DIAG UNIT FAILED: %d failure(s)\n", failures);
 		return 1;
 	}
-	printf("NSS-DIAG UNIT OK: full/partial/zero/cap/ring_full/alloc/map/lent/noop, sources, large, concurrency, read-only stable\n");
+	printf("NSS-DIAG UNIT OK: schema v2 target min(budget,127) full budget/ring/other, partial/zero reasons, fails, sources, large 64-bit, concurrency, no reset on read\n");
 	return 0;
 }
