@@ -119,6 +119,15 @@ Các patch nằm trong fork, được OpenWrt áp lại khi prepare kernel/mac80
 
 Không log tên thiết bị, serial, VID/PID, địa chỉ; không log per-URB/IRQ/packet.
 
+### 5.2b Chẩn đoán boot USB3 (patch `0992`, chỉ log boot, không sửa logic)
+
+| File: hàm | Mã | Ý nghĩa |
+|---|---|---|
+| `drivers/phy/qualcomm/phy-qcom-qmp-usb.c:qmp_usb_power_on` | `USB_QMP_POWER result=ok pcs=0x...` (`pr_info_once`) | QMP USB PHY đã hoàn tất init/power-on lần đầu; timeout/lỗi vẫn chỉ có `dev_err` gốc. QMP USB PHY là **built-in** (`CONFIG_PHY_QCOM_QMP_USB=y`) nên marker nằm trong `vmlinux`, không có `.ko` |
+| `drivers/usb/host/xhci-hub.c:xhci_mx4dbg_portsc` (`GetPortStatus`) | `USB_XHCI_BOOT_PORTSC bus=%u port=%u init|post_reset 0x...` (mỗi port một lần mỗi mốc) | PORTSC thô lúc boot: lần đọc đầu sau khi bật nguồn port (`init`) và một lần sau khi reset port xong (`post_reset`); không lặp lại khi replug. Marker nằm trong `xhci-hcd.ko` |
+
+Cách đọc PORTSC thô: bit0 `CCS` (có kết nối), bit1 `PED` (port enabled), bit3 `OC`, bit4 `PORT_RESET`, bit5..8 `PLS` (0=U0, 4=Disabled, 5=RxDetect, 6=Inactive, 7=Polling, 8=Recovery, 10=Compliance, 15=Resume), bit9 `PP`, bit10..13 speed (3=high-speed, 4=SuperSpeed), bit17 `CSC`, bit22 `PLC`, bit23 `CEC`. `USB_XHCI_PORT_RESET req=1` giữ nguyên, không thêm trường. `USB_XHCI_BOOT_PORTSC` chỉ log một lần/port cho mỗi mốc trong một lần boot; reset lần sau (replug) không log lại.
+
 ### 5.3 NSS WiFi / PPE / EDMA
 
 | File: hàm | Mã | Ý nghĩa |

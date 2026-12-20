@@ -196,6 +196,10 @@ require_marker_file dwc3.ko "MX4DBG evt=USB_"
 require_marker_file xhci-hcd.ko "MX4DBG evt=USB_"
 require_marker_file usb-storage.ko "MX4DBG evt=USB_"
 require_marker_file uas.ko "MX4DBG evt=USB_"
+# 0992 boot diagnostics: QMP USB PHY is built-in (=y) on MX4200v1;
+# the xHCI hub marker lives in the xhci-hcd module.
+require_marker "MX4DBG evt=USB_QMP_POWER result=ok pcs=0x%08x" "$VMLINUX"
+require_marker_file xhci-hcd.ko "MX4DBG evt=USB_XHCI_BOOT_PORTSC bus=%u port=%u %s 0x%08x"
 
 cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.init" ||
 	fail "rootfs nss-wifi.init does not match packaged source"

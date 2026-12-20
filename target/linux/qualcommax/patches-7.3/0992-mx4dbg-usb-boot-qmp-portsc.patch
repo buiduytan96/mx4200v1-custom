@@ -1,0 +1,73 @@
+From: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
+Subject: [PATCH] usb: mx4dbg: log boot QMP PHY power-on and xHCI PORTSC
+
+Add boot-only diagnostics to distinguish QMP PHY power-on failure from
+xHCI port connection/training state on the USB3 root port. No timing,
+reset, PHY, or link logic changes; existing DEBUG markers are unchanged.
+
+Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
+---
+--- a/drivers/usb/host/xhci.h
++++ b/drivers/usb/host/xhci.h
+@@ -1480,6 +1480,7 @@
+ 	unsigned int		link_inactive:1;
+ 	unsigned int		connected:1;
+ 	unsigned int		lpm_incapable:1;
++	unsigned int		mx4dbg_portsc_stage:2;
+ 	unsigned long		resume_timestamp;
+ 	bool			rexit_active;
+ 	/* Slot ID is the index of the device directly connected to the port */
+--- a/drivers/usb/host/xhci-hub.c
++++ b/drivers/usb/host/xhci-hub.c
+@@ -1124,6 +1124,24 @@
+ 	}
+ }
+ 
++static void xhci_mx4dbg_portsc(struct usb_hcd *hcd, struct xhci_port *port,
++			       int portnum, u32 portsc)
++{
++	const char *stage;
++
++	if (port->mx4dbg_portsc_stage == 0) {
++		port->mx4dbg_portsc_stage = 1;
++		stage = "init";
++	} else if (port->mx4dbg_portsc_stage == 2 && !(portsc & PORT_RESET)) {
++		port->mx4dbg_portsc_stage = 3;
++		stage = "post_reset";
++	} else {
++		return;
++	}
++	pr_info("MX4DBG evt=USB_XHCI_BOOT_PORTSC bus=%u port=%u %s 0x%08x\n",
++		hcd->self.busnum, portnum + 1, stage, portsc);
++}
++
+ /*
+  * Converts a raw xHCI port status into the format that external USB 2.0 or USB
+  * 3.0 hubs use.
+@@ -1255,6 +1273,7 @@
+ 			break;
+ 		}
+ 		trace_xhci_get_port_status(port, portsc);
++		xhci_mx4dbg_portsc(hcd, port, portnum, portsc);
+ 		status = xhci_get_port_status(hcd, bus_state, portnum, portsc, &flags);
+ 		if (status == 0xffffffff)
+ 			goto error;
+@@ -1477,6 +1496,8 @@
+ 			portsc |= PORT_RESET;
+ 			xhci_portsc_writel(port, portsc);
+ 			pr_info_ratelimited("MX4DBG evt=USB_XHCI_PORT_RESET req=1\n");
++			if (port->mx4dbg_portsc_stage == 1)
++				port->mx4dbg_portsc_stage = 2;
+ 
+ 			portsc = xhci_portsc_readl(port);
+ 			xhci_dbg(xhci, "set port reset, actual port %d-%d status  = 0x%x\n",
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
+@@ -1979,6 +1979,7 @@
+ 		dev_err(qmp->dev, "phy initialization timed-out\n");
+ 		goto err_disable_pipe_clk;
+ 	}
++	pr_info_once("MX4DBG evt=USB_QMP_POWER result=ok pcs=0x%08x\n", val);
+ 
+ 	return 0;
+ 
