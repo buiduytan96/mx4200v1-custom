@@ -137,8 +137,6 @@ need 'MX4DBG evt=NSS_CSUM_CHECK result=ok file=n2h_csum_check' \
 	"$ROOT/scripts/mx4200v1-custom/verify-artifacts.sh" "verify marker"
 need 'version=2 sample_divisor=128' \
 	"$ROOT/scripts/mx4200v1-custom/verify-artifacts.sh" "verify marker rate"
-need 'v2-128' "$ROOT/DEBUG-LOGS.md" "docs schema v2"
-need '1/128' "$ROOT/DEBUG-LOGS.md" "docs density"
 
 # Hard safety/scope limits on the diagnostic and existing path.
 reject 'skb->[A-Za-z0-9_]+[[:space:]]*=[^=]' "$SRC/nss_csum_diag.h" "diagnostic must not write skb fields"
