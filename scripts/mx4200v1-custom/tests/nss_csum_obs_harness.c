@@ -43,11 +43,12 @@ static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 
 /* Stubs for the newer checksum diagnostic; this harness isolates observer flags. */
 struct nss_csum_diag { int dummy; };
-struct nss_csum_diag_batch { int dummy; };
+struct nss_csum_diag_batch { u32 sample_at; };
 static inline void nss_csum_diag_reset(struct nss_csum_diag *d) { (void)d; }
-static inline void nss_csum_diag_poll_start(const struct nss_csum_diag *d,
-					    int q, struct nss_csum_diag_batch *b)
-{ (void)d; (void)q; (void)b; }
+#define NSS_CSUM_DIAG_NEVER_SAMPLE	128
+static inline u32 nss_csum_diag_poll_advance(const struct nss_csum_diag *d,
+					     int q)
+{ (void)d; (void)q; return NSS_CSUM_DIAG_NEVER_SAMPLE; }
 static inline void nss_csum_diag_flush(struct nss_csum_diag *d, int q,
 				       const struct nss_csum_diag_batch *b)
 { (void)d; (void)q; (void)b; }

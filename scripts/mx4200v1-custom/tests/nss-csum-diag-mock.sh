@@ -45,6 +45,20 @@ python3 "$TESTS/nss_refill_extract.py" extract-csum \
 	"$TESTS/nss_csum_diag_harness.c" -o "$TMP/nss_csum_diag_harness"
 "$TMP/nss_csum_diag_harness"
 
+# Exact canonical 120-step mixed trace (zero-init deferral must not change it).
+MIXED_SHA=86529bf0d37d657ef5fb0348500d09efba0cb63c983373a6a08330a1abadf0f3
+"$TMP/nss_csum_diag_harness" --mixed-trace > "$TMP/mixed-trace.txt"
+mixed_sha=$(sha256sum "$TMP/mixed-trace.txt" | awk '{print $1}')
+if [[ "$mixed_sha" != "$MIXED_SHA" ]]; then
+	echo "NSS-CSUM-DIAG MOCK FAILED: 120-step mixed trace sha256=$mixed_sha want=$MIXED_SHA" >&2
+	exit 1
+fi
+grep -qx 'MIXED_TEST_OK steps=120' "$TMP/mixed-trace.txt" || {
+	echo "NSS-CSUM-DIAG MOCK FAILED: mixed trace missing 120-step marker" >&2
+	exit 1
+}
+echo "NSS-CSUM-DIAG MIXED TRACE OK: 120 steps sha256=$mixed_sha"
+
 # Mutation: move the observer+diagnostic flush block after
 # napi_complete()/enable_irq(); the real-poll harness must catch it.
 mkdir -p "$TMP/mut"
@@ -64,6 +78,55 @@ if [ "$mrc" -eq 0 ] || ! grep -q 'HARNESS FAIL' "$TMP/mut/mutation.log"; then
 	exit 1
 fi
 echo "NSS-CSUM-DIAG MUTATION OK: flush moved after napi_complete/enable_irq caught (rc=$mrc)"
+
+# Mutation: advance sampling state only when the poll has work, skipping the
+# required one PRNG step on empty/budget0 data polls. Both the normal harness
+# and the canonical mixed trace must catch it.
+mkdir -p "$TMP/mut-empty"
+python3 - "$SRC/nss_ring.c" "$TMP/mut-empty/nss_ring.c" <<'PY'
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+advance = ("\tif (csum_qid >= 0)\n"
+           "\t\tdiag_sample_at = nss_csum_diag_poll_advance(&core->csum_diag,\n"
+           "\t\t\t\t\t\t\t   csum_qid);\n")
+guard = "\tif (csum_qid >= 0 && count) {\n"
+if src.count(advance) != 1:
+    raise SystemExit("expected one poll_advance call block")
+if src.count(guard) != 1:
+    raise SystemExit("expected one work guard")
+out = src.replace(advance, "", 1)
+out = out.replace(guard, guard +
+    "\t\tdiag_sample_at = nss_csum_diag_poll_advance(&core->csum_diag,\n"
+    "\t\t\t\t\t\t\t   csum_qid);\n", 1)
+Path(sys.argv[2]).write_text(out, encoding="utf-8", newline="\n")
+PY
+python3 "$TESTS/nss_refill_extract.py" extract-csum \
+	"$TMP/mut-empty/nss_ring.c" "$TMP/mut-empty/nss_csum_generated.h"
+"$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+	-Wno-sign-compare -I"$TMP/mut-empty" -I"$TMP" -I"$SRC" \
+	"$TESTS/nss_csum_diag_harness.c" -o "$TMP/mut-empty/harness_mut"
+set +e
+"$TMP/mut-empty/harness_mut" > "$TMP/mut-empty/normal.log" 2>&1
+nrc=$?
+"$TMP/mut-empty/harness_mut" --mixed-trace > "$TMP/mut-empty/mixed.txt" \
+	2> "$TMP/mut-empty/mixed.err"
+emrc=$?
+set -e
+empty_sha=$(sha256sum "$TMP/mut-empty/mixed.txt" | awk '{print $1}')
+if [[ "$nrc" -eq 0 ]] || ! grep -q 'HARNESS FAIL\|MIXED FAILED' "$TMP/mut-empty/normal.log"; then
+	echo "NSS-CSUM-DIAG MOCK FAILED: skipped-empty-advance mutation not caught" \
+		"by harness (rc=$nrc)" >&2
+	exit 1
+fi
+if [[ "$emrc" -eq 0 || "$empty_sha" == "$MIXED_SHA" ]]; then
+	echo "NSS-CSUM-DIAG MOCK FAILED: skipped-empty-advance mutation not caught" \
+		"by mixed trace (rc=$emrc sha=$empty_sha)" >&2
+	exit 1
+fi
+echo "NSS-CSUM-DIAG EMPTY-POLL MUTATION OK: skipped empty/budget0 advance" \
+	"caught (harness rc=$nrc mixed rc=$emrc)"
 
 need() {
 	local pattern="$1" file="$2" label="$3"
@@ -88,7 +151,15 @@ need 'DEFINE_SHOW_ATTRIBUTE(nss_csum_diag);' "$SRC/nss_core.c" "read-only diag s
 need 'MX4DBG evt=NSS_CSUM_CHECK result=ok file=n2h_csum_check' "$SRC/nss_core.c" "diag success marker"
 need 'MX4DBG evt=NSS_CSUM_CHECK result=fail file=n2h_csum_check' "$SRC/nss_core.c" "diag failure marker"
 need 'nss_csum_diag_reset(&core->csum_diag);' "$SRC/nss_ring.c" "ring-start diag reset"
-need 'nss_csum_diag_poll_start(&core->csum_diag' "$SRC/nss_ring.c" "per-poll sampling start"
+need 'nss_csum_diag_poll_advance(&core->csum_diag' "$SRC/nss_ring.c" "per-poll sampling advance"
+need 'diag_sample_at = nss_csum_diag_poll_advance' "$SRC/nss_ring.c" "advance before work"
+need 'if (csum_qid >= 0 && count) {' "$SRC/nss_ring.c" "batch init guarded by count"
+need 'if (csum_qid >= 0 && done)' "$SRC/nss_ring.c" "batch flush guarded by done"
+advance_sig='static inline u32 nss_csum_diag_poll_advance(const struct '"
+advance_sig+='nss_csum_diag *diag'"
+need "$advance_sig" "$SRC/nss_csum_diag.h" "single PRNG advance helper"
+reject 'nss_csum_diag_poll_start' "$SRC/nss_ring.c" "old poll_start call removed from ring"
+reject 'nss_csum_diag_poll_start' "$SRC/nss_csum_diag.h" "no dead test-only poll_start wrapper"
 need 'nss_csum_diag_check(csum_diag, skb, desc->bit_flags);' "$SRC/nss_ring.c" "pre-GRO packet check"
 need 'nss_csum_diag_flush(&core->csum_diag' "$SRC/nss_ring.c" "batch diag flush"
 need 'skb_checksum(skb, (int)l4_off, (int)l4_len, 0)' "$SRC/nss_csum_diag.h" "Linux skb_checksum reuse"

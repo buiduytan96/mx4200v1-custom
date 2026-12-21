@@ -788,6 +788,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	struct nss_csum_obs_batch csum_obs;
 	struct nss_csum_diag_batch csum_diag;
 	u32 nss_index, count, hlos_index;
+	u32 diag_sample_at = NSS_CSUM_DIAG_NEVER_SAMPLE;
 	int done = 0;
 	int qid, csum_qid;
 
@@ -799,11 +800,9 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	else
 		qid = ctx->cause - NSS_CAUSE_DATA_QUEUE_0 + 1;
 	csum_qid = qid - 1;
-	if (csum_qid >= 0) {
-		csum_obs = (struct nss_csum_obs_batch){ 0 };
-		nss_csum_diag_poll_start(&core->csum_diag, csum_qid,
-					 &csum_diag);
-	}
+	if (csum_qid >= 0)
+		diag_sample_at = nss_csum_diag_poll_advance(&core->csum_diag,
+							   csum_qid);
 
 	ring = &core->n2h[qid];
 	map = core->if_map;
@@ -813,6 +812,11 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	count = (nss_index - hlos_index) & (NSS_RING_ENTRIES - 1);
 	count = min_t(u32, count, budget);
 	dma_rmb();
+	if (csum_qid >= 0 && count) {
+		csum_obs = (struct nss_csum_obs_batch){ 0 };
+		csum_diag = (struct nss_csum_diag_batch){ 0 };
+		csum_diag.sample_at = diag_sample_at;
+	}
 
 	while (done < count) {
 		struct n2h_descriptor *desc = &ring->desc[hlos_index];

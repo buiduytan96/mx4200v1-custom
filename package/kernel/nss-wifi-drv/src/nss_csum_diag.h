@@ -29,7 +29,7 @@
 
 /* Diagnostic-only counters, schema v2: raw-packet indexed sampling.
  *
- * poll_start draws sample_at uniformly in 0..127 once per queue per poll
+ * poll_advance draws sample_at uniformly in 0..127 once per queue per poll
  * before any packet is parsed. Every packet reaching the pre-GRO hook
  * advances raw_seen without reading packet headers; only the packet at raw
  * position sample_at is validated fail-closed and, when eligible, has its
@@ -119,36 +119,28 @@ static inline void nss_csum_diag_init(struct nss_csum_diag *diag)
 	nss_csum_diag_reset(diag);
 }
 
-/* One xorshift32 step per poll chooses a raw packet position 0..127
- * pseudo-randomly per queue and poll before any packet is parsed.
+/* Advance one queue's sampling state and draw sample_at 0..127 once per
+ * data-queue poll, before any packet is parsed.
  */
-static inline void nss_csum_diag_poll_start(const struct nss_csum_diag *diag,
-					    int queue,
-					    struct nss_csum_diag_batch *batch)
+static inline u32 nss_csum_diag_poll_advance(const struct nss_csum_diag *diag,
+					     int queue)
 {
-	unsigned int c;
+	struct nss_csum_diag_queue *q;
+	u32 state;
 
-	for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++)
-		batch->count[c] = 0;
-	batch->raw_seen = 0;
-	batch->sample_at = NSS_CSUM_DIAG_NEVER_SAMPLE;
 	if (queue < 0 || queue >= NSS_CSUM_DIAG_QUEUES)
-		return;
+		return NSS_CSUM_DIAG_NEVER_SAMPLE;
 
 	/* Reset is cold and before IRQs; debugfs never reads sample_state. */
-	{
-		struct nss_csum_diag_queue *q = (struct nss_csum_diag_queue *)
-						 &diag->q[queue];
-		u32 state = READ_ONCE(q->sample_state);
-
-		state ^= state << 13;
-		state ^= state >> 17;
-		state ^= state << 5;
-		if (!state)
-			state = 0x9e3779b9u;
-		WRITE_ONCE(q->sample_state, state);
-		batch->sample_at = state & NSS_CSUM_DIAG_SAMPLE_MASK;
-	}
+	q = (struct nss_csum_diag_queue *)&diag->q[queue];
+	state = READ_ONCE(q->sample_state);
+	state ^= state << 13;
+	state ^= state >> 17;
+	state ^= state << 5;
+	if (!state)
+		state = 0x9e3779b9u;
+	WRITE_ONCE(q->sample_state, state);
+	return state & NSS_CSUM_DIAG_SAMPLE_MASK;
 }
 
 static inline void nss_csum_diag_flush(struct nss_csum_diag *diag, int queue,

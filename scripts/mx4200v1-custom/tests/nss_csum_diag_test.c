@@ -868,7 +868,7 @@ static u32 xorshift32(u32 x)
 	return x;
 }
 
-static void case_poll_start_and_one_sample_per_batch(void)
+static void case_poll_advance_and_one_sample_per_batch(void)
 {
 	const struct nss_csum_diag_fixture *good =
 		fixture_by_name("ipv4_good_set");
@@ -876,7 +876,7 @@ static void case_poll_start_and_one_sample_per_batch(void)
 	struct nss_csum_diag_batch b;
 	struct sk_buff skb;
 	u8 *owned;
-	u32 seed, state;
+	u32 seed, state, got;
 	int i;
 	long r0, w0;
 
@@ -888,30 +888,35 @@ static void case_poll_start_and_one_sample_per_batch(void)
 	d.q[2].sample_state = seed;
 	r0 = access_read_calls;
 	w0 = access_write_calls;
-	nss_csum_diag_poll_start(&d, 2, &b);
+	got = nss_csum_diag_poll_advance(&d, 2);
 	state = xorshift32(seed);
-	expect_int("poll-start", "read state", access_read_calls - r0, 1);
-	expect_int("poll-start", "write state", access_write_calls - w0, 1);
-	expect_int("poll-start", "sample_at", b.sample_at,
+	expect_int("poll-advance", "read state", access_read_calls - r0, 1);
+	expect_int("poll-advance", "write state", access_write_calls - w0, 1);
+	expect_int("poll-advance", "sample_at", got,
 		   state & NSS_CSUM_DIAG_SAMPLE_MASK);
-	expect_int("poll-start", "sample_at target", b.sample_at, 5);
-	expect_int("poll-start", "sample divisor",
+	expect_int("poll-advance", "sample_at target", got, 5);
+	expect_int("poll-advance", "sample divisor",
 		   NSS_CSUM_DIAG_SAMPLE_DIVISOR, 128);
-	expect_int("poll-start", "raw_seen zero", b.raw_seen, 0);
-	expect_int("poll-start", "state advanced", d.q[2].sample_state, state);
-	for (i = 0; i < NSS_CSUM_DIAG_COUNTERS; i++)
-		expect_int("poll-start", "batch zero", b.count[i], 0);
+	expect_int("poll-advance", "state advanced", d.q[2].sample_state, state);
 
-	seed = 7;
-	nss_csum_diag_poll_start(&d, -1, &b);
-	expect_int("poll-invalid", "sample_at never", b.sample_at,
+	r0 = access_read_calls;
+	w0 = access_write_calls;
+	got = nss_csum_diag_poll_advance(&d, -1);
+	expect_int("poll-invalid", "sample_at never", got,
 		   NSS_CSUM_DIAG_NEVER_SAMPLE);
-	nss_csum_diag_poll_start(&d, NSS_CSUM_DIAG_QUEUES, &b);
-	expect_int("poll-invalid", "sample_at never 2", b.sample_at,
+	got = nss_csum_diag_poll_advance(&d, NSS_CSUM_DIAG_QUEUES);
+	expect_int("poll-invalid", "sample_at never 2", got,
 		   NSS_CSUM_DIAG_NEVER_SAMPLE);
-	expect_int("poll-invalid", "raw_seen zero", b.raw_seen, 0);
+	expect_int("poll-invalid", "no accessor read", access_read_calls - r0, 0);
+	expect_int("poll-invalid", "no accessor write", access_write_calls - w0, 0);
 	expect_int("poll-invalid", "state untouched", d.q[2].sample_state, state);
-	(void)seed;
+
+	/* xorshift32 zero escape remains covered by the shared advance helper. */
+	d.q[3].sample_state = 0;
+	got = nss_csum_diag_poll_advance(&d, 3);
+	expect_int("poll-zero", "sample_at", got,
+		   0x9e3779b9u & NSS_CSUM_DIAG_SAMPLE_MASK);
+	expect_int("poll-zero", "state", d.q[3].sample_state, 0x9e3779b9u);
 
 	/* At most one software checksum per batch, even with sample_at=0. */
 	skb = fixture_skb(good->frame, good->len, &owned);
@@ -1079,7 +1084,7 @@ int main(void)
 	case_fixtures();
 	case_metadata_exclusions();
 	case_no_sample_match_and_accessors();
-	case_poll_start_and_one_sample_per_batch();
+	case_poll_advance_and_one_sample_per_batch();
 	case_raw_positions_64_126_no_clamp();
 	case_concurrency_order();
 	if (trace_oob_calls) {

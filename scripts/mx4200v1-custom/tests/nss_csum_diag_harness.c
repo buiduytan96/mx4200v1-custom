@@ -355,18 +355,17 @@ static __wsum skb_checksum(const struct sk_buff *skb, int offset, int len,
 	harness_checksum_calls++;
 	return harness_csum_partial(skb->data + offset, len, csum);
 }
-#define nss_csum_diag_poll_start harness_real_diag_poll_start
+#define nss_csum_diag_poll_advance harness_real_diag_poll_advance
 #define nss_csum_diag_flush harness_real_diag_flush
 #include "nss_csum_diag.h"
-#undef nss_csum_diag_poll_start
+#undef nss_csum_diag_poll_advance
 #undef nss_csum_diag_flush
-static int diag_poll_start_calls, diag_flush_calls;
-static inline void nss_csum_diag_poll_start(const struct nss_csum_diag *diag,
-					    int queue,
-					    struct nss_csum_diag_batch *batch)
+static int diag_poll_advance_calls, diag_flush_calls;
+static inline u32 nss_csum_diag_poll_advance(const struct nss_csum_diag *diag,
+					     int queue)
 {
-	diag_poll_start_calls++;
-	harness_real_diag_poll_start(diag, queue, batch);
+	diag_poll_advance_calls++;
+	return harness_real_diag_poll_advance(diag, queue);
 }
 static inline void nss_csum_diag_flush(struct nss_csum_diag *diag, int queue,
 				       const struct nss_csum_diag_batch *batch)
@@ -586,7 +585,7 @@ static inline void enable_irq(int irq)
 
 static void reset_stubs(void)
 {
-	obs_flush_calls = diag_poll_start_calls = diag_flush_calls = 0;
+	obs_flush_calls = diag_poll_advance_calls = diag_flush_calls = 0;
 	gro_calls = snoop_calls = unmap_calls = free_calls = refill_calls = 0;
 	wifili_take = 0;
 	harness_checksum_calls = harness_oob_calls = harness_gro_order = 0;
@@ -1315,9 +1314,12 @@ static void case_poll_batch_idle_skip(void)
 
 	/* Empty-buffer queue 0 is outside the four data queues. */
 	init_core(&core);
+	before = core.csum_diag.q[0].sample_state;
 	expect_int("qid0-batch", "poll return",
 		   poll_data(&core, 64, NSS_CAUSE_EMPTY_BUFFER_QUEUE), 0);
-	expect_int("qid0-batch", "poll_start", diag_poll_start_calls, 0);
+	expect_int("qid0-batch", "poll_advance", diag_poll_advance_calls, 0);
+	expect_int("qid0-batch", "state unchanged",
+		   core.csum_diag.q[0].sample_state, before);
 	expect_int("qid0-batch", "obs_flush", obs_flush_calls, 0);
 	expect_int("qid0-batch", "diag_flush", diag_flush_calls, 0);
 
@@ -1328,13 +1330,38 @@ static void case_poll_batch_idle_skip(void)
 	before = core.csum_diag.q[0].sample_state;
 	expect_int("idle-data-batch", "poll return",
 		   poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_0), 0);
-	expect_int("idle-data-batch", "poll_start", diag_poll_start_calls, 1);
+	expect_int("idle-data-batch", "poll_advance",
+		   diag_poll_advance_calls, 1);
 	expect_int("idle-data-batch", "obs_flush", obs_flush_calls, 0);
 	expect_int("idle-data-batch", "diag_flush", diag_flush_calls, 0);
-	if (core.csum_diag.q[0].sample_state == before)
-		fail("idle-data-batch", "sample_state did not advance");
+	expect_int("idle-data-batch", "state advanced once",
+		   core.csum_diag.q[0].sample_state, xorshift32(before));
 	nss_csum_diag_read(&core.csum_diag, &snap);
 	expect_snap("idle-data-batch", "counters zero", &snap, 0,
+		    NSS_CSUM_DIAG_PACKETS_SEEN, 0);
+
+	/* Budget 0 with pending descriptors also advances state once, leaves
+	 * every batch and ring index untouched, and does not flush.
+	 */
+	init_core(&core);
+	put_fixture(&core, 1, 0, f, NSS_N2H_BUFFER_PACKET);
+	put_fixture(&core, 1, 1, f, NSS_N2H_BUFFER_PACKET);
+	publish_count(&core, 1, 2);
+	core.csum_diag.q[0].sample_state = 1;
+	expect_int("budget0-empty", "poll return",
+		   poll_data(&core, 0, NSS_CAUSE_DATA_QUEUE_0), 0);
+	expect_int("budget0-empty", "poll_advance",
+		   diag_poll_advance_calls, 1);
+	expect_int("budget0-empty", "obs_flush", obs_flush_calls, 0);
+	expect_int("budget0-empty", "diag_flush", diag_flush_calls, 0);
+	expect_int("budget0-empty", "checksum calls", harness_checksum_calls, 0);
+	expect_int("budget0-empty", "state advanced once",
+		   core.csum_diag.q[0].sample_state, xorshift32(1));
+	expect_int("budget0-empty", "ring unchanged", core.n2h[1].hlos_index, 0);
+	expect_int("budget0-empty", "map unchanged",
+		   core.if_map->n2h_hlos_index[1], 0);
+	nss_csum_diag_read(&core.csum_diag, &snap);
+	expect_snap("budget0-empty", "packets not counted", &snap, 0,
 		    NSS_CSUM_DIAG_PACKETS_SEEN, 0);
 
 	/* Active data poll flushes once before napi_complete/enable_irq. */
@@ -1345,7 +1372,8 @@ static void case_poll_batch_idle_skip(void)
 	watch_core(&core);
 	expect_int("data-batch", "poll return",
 		   poll_data(&core, 64, NSS_CAUSE_DATA_QUEUE_0), 1);
-	expect_int("data-batch", "poll_start", diag_poll_start_calls, 1);
+	expect_int("data-batch", "poll_advance",
+		   diag_poll_advance_calls, 1);
 	expect_int("data-batch", "obs_flush", obs_flush_calls, 1);
 	expect_int("data-batch", "diag_flush", diag_flush_calls, 1);
 	expect_int("data-batch", "checksum calls", harness_checksum_calls, 1);
@@ -1360,8 +1388,151 @@ static void case_poll_batch_idle_skip(void)
 		    NSS_CSUM_DIAG_V4_MATCH, 1);
 }
 
-int main(void)
+static void mixed_emit_step(int step, int qid, const char *tag,
+			     struct nss_core *core, int rc)
 {
+	int mq = qid - 1;
+	unsigned int c, i;
+	unsigned int slot = mq >= 0 ? (unsigned int)mq : NSS_CSUM_DIAG_QUEUES - 1;
+
+	printf("step=%d qid=%d tag=%s rc=%d state=%u ", step, qid, tag, rc,
+	       mq >= 0 ? core->csum_diag.q[mq].sample_state : 0u);
+	printf("s0=%u s1=%u s2=%u s3=%u chk=%d obs=%d diag=%d ring=%u map=%u\n",
+	       core->csum_diag.q[0].sample_state,
+	       core->csum_diag.q[1].sample_state,
+	       core->csum_diag.q[2].sample_state,
+	       core->csum_diag.q[3].sample_state,
+	       harness_checksum_calls, obs_flush_calls, diag_flush_calls,
+	       qid > 0 ? core->n2h[qid].hlos_index : 0u,
+	       qid > 0 ? core->if_map->n2h_hlos_index[qid] : 0u);
+	/* Keep the rx-lab trace oracle byte-identical: qid0 displays the last
+	 * data slot, and its obsq field printed that slot's first diagnostic
+	 * counters. MIXED_STEP asserts the live qid0 state separately.
+	 */
+	printf("  diagq=");
+	for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++)
+		printf("%s%llu", c ? "," : "",
+		       (unsigned long long)core->csum_diag.q[slot].count[c]);
+	printf(" obsq=");
+	for (i = 0; i < NSS_CSUM_OBS_CLASSES; i++)
+		printf("%s%llu", i ? "," : "",
+		       (unsigned long long)(mq >= 0 ?
+			core->csum_obs.q[mq].count[i] :
+			core->csum_diag.q[slot].count[i]));
+	printf("\n");
+}
+
+#define MIXED_STEP(QID, BUDGET, TAG, WANT_RC, WANT_CHK, WANT_OBS, WANT_DIAG, WORK) do { \
+	int mq = (int)(QID) - 1; \
+	u32 ms_before[NSS_CSUM_DIAG_QUEUES]; \
+	struct nss_csum_diag_snapshot mds_before, mds_after; \
+	struct nss_csum_obs_snapshot mos_before, mos_after; \
+	unsigned int mq_i; \
+	u32 mwant; \
+	reset_stubs(); \
+	for (mq_i = 0; mq_i < NSS_CSUM_DIAG_QUEUES; mq_i++) \
+		ms_before[mq_i] = core.csum_diag.q[mq_i].sample_state; \
+	if (mq >= 0) { \
+		nss_csum_diag_read(&core.csum_diag, &mds_before); \
+		nss_csum_obs_read(&core.csum_obs, &mos_before); \
+	} \
+	rc = poll_data(&core, (BUDGET), (QID) > 0 ? \
+		       NSS_CAUSE_DATA_QUEUE_0 + (QID) - 1 : \
+		       NSS_CAUSE_EMPTY_BUFFER_QUEUE); \
+	expect_int("mixed", TAG " return", rc, (WANT_RC)); \
+	expect_int("mixed", TAG " advance", diag_poll_advance_calls, (QID) > 0 ? 1 : 0); \
+	expect_int("mixed", TAG " checksum", harness_checksum_calls, (WANT_CHK)); \
+	expect_int("mixed", TAG " obs flush", obs_flush_calls, (WANT_OBS)); \
+	expect_int("mixed", TAG " diag flush", diag_flush_calls, (WANT_DIAG)); \
+	for (mq_i = 0; mq_i < NSS_CSUM_DIAG_QUEUES; mq_i++) { \
+		mwant = ms_before[mq_i]; \
+		if ((int)mq_i == mq) \
+			mwant = xorshift32(mwant); \
+		expect_int("mixed", TAG " state", \
+			   core.csum_diag.q[mq_i].sample_state, mwant); \
+	} \
+	if (mq >= 0 && !(WORK)) { \
+		nss_csum_diag_read(&core.csum_diag, &mds_after); \
+		nss_csum_obs_read(&core.csum_obs, &mos_after); \
+		if (memcmp(&mds_before, &mds_after, sizeof(mds_before)) != 0) \
+			fail("mixed", TAG " idle diag changed"); \
+		if (memcmp(&mos_before, &mos_after, sizeof(mos_before)) != 0) \
+			fail("mixed", TAG " idle obs changed"); \
+	} \
+	mixed_emit_step(step, (QID), TAG, &core, rc); \
+	step++; \
+} while (0)
+
+static void case_mixed_120_step_trace(int *step_out)
+{
+	static const u32 base_seed[NSS_CSUM_DIAG_QUEUES] = {
+		0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+	};
+	static const u32 targets[] = { 0, 1, 2, 63, 64, 126, 127 };
+	const struct nss_csum_diag_fixture *f = fx("ipv4_good_set");
+	struct nss_core core;
+	unsigned int qid, q, t, i;
+	int step = 0, rc;
+
+	for (qid = 1; qid <= 4; qid++) {
+		init_core(&core);
+		for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++)
+			core.csum_diag.q[q].sample_state = base_seed[q];
+		core.csum_diag.q[qid - 1].sample_state = 1;
+
+		MIXED_STEP(qid, 64, "empty64_a", 0, 0, 0, 0, 0);
+		for (i = 0; i < 2; i++)
+			put_fixture(&core, qid, i, f, NSS_N2H_BUFFER_PACKET);
+		publish_count(&core, qid, 2);
+		MIXED_STEP(qid, 0, "budget0_pending2", 0, 0, 0, 0, 0);
+		MIXED_STEP(qid, 64, "active2_after_budget0", 2, 0, 1, 1, 1);
+		MIXED_STEP(qid, 64, "empty_after_active", 0, 0, 0, 0, 0);
+		for (i = 0; i < 2; i++)
+			put_fixture(&core, qid, i, f, NSS_N2H_BUFFER_PACKET);
+		publish_count(&core, qid, 2);
+		MIXED_STEP(qid, 1, "budget1_pending2", 1, 0, 1, 1, 1);
+		MIXED_STEP(qid, 1, "carry1", 1, 0, 1, 1, 1);
+		MIXED_STEP(0, 64, "empty_qid0", 0, 0, 0, 0, 0);
+		MIXED_STEP(qid, 0, "budget0_empty", 0, 0, 0, 0, 0);
+		MIXED_STEP(qid, 64, "empty64_b", 0, 0, 0, 0, 0);
+		for (t = 0; t < ARRAY_SIZE(targets); t++) {
+			MIXED_STEP(qid, 64, "empty_before_target", 0, 0, 0, 0, 0);
+			core.csum_diag.q[qid - 1].sample_state =
+				seed_for_target(targets[t]);
+			for (i = 0; i < 2; i++)
+				put_fixture(&core, qid, i, f,
+					    NSS_N2H_BUFFER_PACKET);
+			publish_count(&core, qid, 2);
+			i = targets[t] <= 1 ? 1 : 0;
+			MIXED_STEP(qid, 64, "active2_target", 2, i, 1, 1, 1);
+			if ((core.csum_diag.q[qid - 1].sample_state &
+			     NSS_CSUM_DIAG_SAMPLE_MASK) != targets[t])
+				fail("mixed", "target position mismatch");
+			MIXED_STEP(qid, 64, "empty_after_target", 0, 0, 0, 0, 0);
+		}
+	}
+	if (step != 120)
+		fail("mixed", "expected 120 steps");
+	printf("MIXED_TEST_OK steps=%d\n", step);
+	if (step_out)
+		*step_out = step;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 1) {
+		if (argc != 2 || strcmp(argv[1], "--mixed-trace") != 0) {
+			fprintf(stderr, "usage: %s [--mixed-trace]\n", argv[0]);
+			return 2;
+		}
+		case_mixed_120_step_trace(NULL);
+		if (failures) {
+			fprintf(stderr, "NSS-CSUM-DIAG MIXED FAILED: %d failure(s)\n",
+				failures);
+			return 1;
+		}
+		return 0;
+	}
 	case_poll_wiring_order_and_fail_closed();
 	case_real_poll_all_fixtures();
 	case_budget_exhausted_flush();
@@ -1379,6 +1550,7 @@ int main(void)
 	puts("NSS-CSUM-DIAG HARNESS OK: real nss_data_recv/nss_poll_n2h, v2 raw 1/128 mask127,");
 	puts("  31 fixtures per poll, positions 63/64/126 + sample_at 127 no clamp,");
 	puts("  budgets 0/1/64/65/127/65535, mixed excluded, FP/FN, max one sample/poll,");
-	puts("  flush before rearm/after exhausted, per-queue, skb unchanged, reset");
+	puts("  flush before rearm/after exhausted, per-queue, skb unchanged, reset,");
+	puts("  idle/budget0 state advance, 120-step mixed trace");
 	return 0;
 }
