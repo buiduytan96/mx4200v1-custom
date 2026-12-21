@@ -1,3 +1,79 @@
+# Linksys MX4200 v1 DEBUG
+
+Firmware **debug-1.0** cho Linksys MX4200 v1, dựng trên OpenWrt với
+kernel 7.3.9, NSS 12.5 và PPE. Bản nguồn tương ứng: commit
+[`b00a984156`][f] (nhánh `main`; cập nhật README bằng commit tài liệu
+riêng, không đổi firmware). Đây là bản DEBUG.
+
+## 7 thay đổi so với `55e4bc653f`
+
+- Mesh chỉ nhận `PACKET_EXT`: `nss_poll_n2h()` chỉ gọi `nss_mesh_recv()`
+  cho descriptor `NSS_N2H_BUFFER_PACKET_EXT`.
+- Tra cứu redirect dùng vòng lặp con trỏ trên `nss_redir_tbl`, giữ thứ
+  tự `READ_ONCE` cho `n2h` rồi `h2n`.
+- `nss_msg_complete()` thành `static inline` trong `nss_drv.h`; bản
+  riêng trong `nss_msg.c` được bỏ.
+- `nss_isr()` gọi `napi_schedule_irqoff()` sau `disable_irq_nosync()`.
+- `nss_poll_n2h()` giữ chỉ số ring `hlos_index` cục bộ và ghi ring/map
+  một lần sau poll có việc.
+- `struct nss_n2h_ring` căn cacheline (`____cacheline_aligned_in_smp`)
+  để mỗi queue NAPI ghi host index riêng.
+- Backport OpenWrt `33841337f9` ([upstream][u]): giữ aggregate download
+  qua shaper/qdisc CAKE dưới dạng frame list cho PPE/CAKE split-GSO
+  (3 tệp `qca_edma.c`, `qca_ppe_flow_offload.c`, `qca_edma.h`).
+
+## Cấu hình cần lưu ý
+
+- AP mở `Linksys-MX4200` (3 radio, guest `mxguest` `192.168.77.1/24`)
+  chỉ được tạo ở lần boot sạch/factory reset đầu tiên trên đúng
+  `linksys,mx4200v1`; sysupgrade giữ cấu hình không tự thêm/bật/sửa
+  WiFi hay guest.
+- Cách ly guest (`isolate`/`bridge_isolate`, zone `mxguest`) mới được
+  kiểm offline; cần xác minh thực tế trên phần cứng.
+- Không tự gán WAN2, không tự bật cân bằng tải. PBR và SQM/CAKE tắt
+  mặc định (`enabled='0'`).
+- Cache skb-head 2 KiB là opt-in lúc build (`MX4200V1_SKB_CACHE=1`);
+  mặc định build không bật và tham số runtime `skb_cache_2k` mặc định
+  tắt.
+- Bản DEBUG giữ log chẩn đoán `MX4DBG`; xem [DEBUG-LOGS.md](DEBUG-LOGS.md).
+- USB3 có chẩn đoán link/tốc độ/fallback High-Speed 480 Mbps nhưng
+  chưa xác nhận sửa được fallback 480.
+
+## Benchmark host
+
+Số đo trên host x86-64 mô phỏng (51 cặp xen kẽ/mode, stub NAPI/DMA,
+không phải router), so với `55e4bc653f` (B−A):
+
+- `data-64`: paired Δ median `-63,216 ns/poll` (khoảng `-16,49%`).
+- `idle-q0` rỗng: paired Δ median `+0,266 ns/poll` (khoảng `+8,88%`).
+- `idle-data` trung tính; `data-1` khoảng `-2,441 ns/poll`.
+
+Đây là mô phỏng host, không suy ra throughput thực tế của router.
+
+## Cảnh báo nâng cấp
+
+Chỉ dùng cho đúng model Linksys MX4200 v1. Backup cấu hình trước khi
+nâng cấp; dùng quy trình sysupgrade chuẩn giữ cấu hình và ghi vào slot
+đối diện. Tài liệu này không cung cấp lệnh flash.
+
+## Tài liệu liên quan
+
+- [MX4200V1-CUSTOM.md](MX4200V1-CUSTOM.md): bối cảnh cũ của fork; không
+  dùng số version trong đó cho bản hiện tại.
+- [DEBUG-LOGS.md](DEBUG-LOGS.md): log và chẩn đoán DEBUG.
+- [SQM-PPE-CAKE.md](SQM-PPE-CAKE.md): cấu hình, đo và kiểm chứng PPE/CAKE.
+- [SKB-CACHE-OPTIN.md](scripts/mx4200v1-custom/SKB-CACHE-OPTIN.md):
+  build opt-in và tham số cache 2 KiB.
+
+[f]: https://github.com/buiduytan96/mx4200v1-custom/commit/b00a9841568ec6bb8d5252072b33eccddc12b424
+[u]: https://github.com/openwrt/openwrt/commit/33841337f9af2b7140e0da0e135d1f86b33b0b5e
+
+---
+
+> **Upstream README (giữ nguyên bên dưới).** Nội dung này thuộc upstream
+> `ppe-nss` (kernel 6.18, thử nghiệm trên AX3600) và không đại diện cho
+> firmware Linksys MX4200 v1 DEBUG ở trên.
+
 # OpenWrt with PPE and NSS offload for IPQ807x and IPQ60xx
 
 OpenWrt main with hardware offload for Qualcomm IPQ807x and IPQ60xx routers
