@@ -183,6 +183,7 @@ struct nss_core {
 };
 
 static int disable_irq_calls, napi_schedule_calls, request_irq_calls;
+static int napi_schedule_irqoff_calls, disable_irq_calls_at_schedule;
 static int first_request_seq = -1, first_request_posted = -1;
 static int first_request_csum = -1;
 static int first_request_diag_reset = -1;
@@ -199,6 +200,12 @@ static inline void napi_schedule(struct napi_struct *n)
 {
 	(void)n;
 	napi_schedule_calls++;
+}
+static inline void napi_schedule_irqoff(struct napi_struct *n)
+{
+	(void)n;
+	disable_irq_calls_at_schedule = disable_irq_calls;
+	napi_schedule_irqoff_calls++;
 }
 static inline const char *dev_name(const void *dev)
 {
@@ -355,6 +362,8 @@ static void reset_stubs(void)
 	alloc_calls = map_calls = lent_calls = unmap_calls = free_calls = 0;
 	doorbell_calls = printk_calls = skb_used = 0;
 	disable_irq_calls = napi_schedule_calls = request_irq_calls = 0;
+	napi_schedule_irqoff_calls = 0;
+	disable_irq_calls_at_schedule = 0;
 	first_request_seq = first_request_posted = first_request_csum = -1;
 	first_request_diag_reset = -1;
 	csum_diag_reset_calls = 0;
@@ -508,6 +517,16 @@ static void expect_int(const char *name, const char *what,
 			 what, got, want);
 		fail(name, msg);
 	}
+}
+
+static void expect_isr_irqoff(const char *name)
+{
+	expect_int(name, "disable calls", disable_irq_calls, 1);
+	expect_int(name, "disable calls at schedule",
+		   disable_irq_calls_at_schedule, 1);
+	expect_int(name, "napi schedule calls", napi_schedule_calls, 0);
+	expect_int(name, "napi schedule irqoff calls",
+		   napi_schedule_irqoff_calls, 1);
 }
 
 static void init_core(struct nss_core *core)
@@ -997,8 +1016,7 @@ static void case_isr_and_reset_wiring(void)
 	ctx.cause = NSS_CAUSE_EMPTY_BUFFER_SOS;
 	ret = nss_isr(67, &ctx);
 	expect_int("isr-sos", "isr return", ret, IRQ_HANDLED);
-	expect_int("isr-sos", "disable calls", disable_irq_calls, 1);
-	expect_int("isr-sos", "napi schedule calls", napi_schedule_calls, 1);
+	expect_isr_irqoff("isr-sos");
 	render(&core, &c);
 	expect_val(&c, "isr-sos", "irq_sos", 1);
 	expect_val(&c, "isr-sos", "sos_polls", 0);
@@ -1007,8 +1025,7 @@ static void case_isr_and_reset_wiring(void)
 	ctx.cause = NSS_CAUSE_DATA_QUEUE_0;
 	ret = nss_isr(69, &ctx);
 	expect_int("isr-data", "isr return", ret, IRQ_HANDLED);
-	expect_int("isr-data", "disable calls", disable_irq_calls, 1);
-	expect_int("isr-data", "napi schedule calls", napi_schedule_calls, 1);
+	expect_isr_irqoff("isr-data");
 	render(&core, &c);
 	expect_val(&c, "isr-data", "irq_sos", 0);
 }

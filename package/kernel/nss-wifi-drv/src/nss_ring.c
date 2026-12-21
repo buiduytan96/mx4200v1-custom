@@ -959,7 +959,7 @@ static irqreturn_t nss_isr(int irq, void *data)
 	if (ctx->cause == NSS_CAUSE_EMPTY_BUFFER_SOS)
 		nss_diag_note_irq_sos(&ctx->core->diag);
 	disable_irq_nosync(irq);
-	napi_schedule(&ctx->napi);
+	napi_schedule_irqoff(&ctx->napi);
 
 	return IRQ_HANDLED;
 }
