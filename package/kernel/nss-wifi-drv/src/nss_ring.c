@@ -787,7 +787,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	struct nss_if_mem_map *map;
 	struct nss_csum_obs_batch csum_obs;
 	struct nss_csum_diag_batch csum_diag;
-	u32 nss_index, count;
+	u32 nss_index, count, hlos_index;
 	int done = 0;
 	int qid, csum_qid;
 
@@ -808,13 +808,14 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	ring = &core->n2h[qid];
 	map = core->if_map;
 
+	hlos_index = ring->hlos_index;
 	nss_index = READ_ONCE(map->n2h_nss_index[qid]);
-	count = (nss_index - ring->hlos_index) & (NSS_RING_ENTRIES - 1);
+	count = (nss_index - hlos_index) & (NSS_RING_ENTRIES - 1);
 	count = min_t(u32, count, budget);
 	dma_rmb();
 
 	while (done < count) {
-		struct n2h_descriptor *desc = &ring->desc[ring->hlos_index];
+		struct n2h_descriptor *desc = &ring->desc[hlos_index];
 		struct sk_buff *skb = (struct sk_buff *)(uintptr_t)desc->opaque;
 
 		/* The message buffer comes back on this ring like everything
@@ -900,8 +901,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 			}
 		}
 next:
-		ring->hlos_index = (ring->hlos_index + 1) &
-				   (NSS_RING_ENTRIES - 1);
+		hlos_index = (hlos_index + 1) & (NSS_RING_ENTRIES - 1);
 		done++;
 	}
 
@@ -910,8 +910,10 @@ next:
 		nss_csum_diag_flush(&core->csum_diag, csum_qid, &csum_diag);
 	}
 
-	if (done)
-		WRITE_ONCE(map->n2h_hlos_index[qid], ring->hlos_index);
+	if (done) {
+		ring->hlos_index = hlos_index;
+		WRITE_ONCE(map->n2h_hlos_index[qid], hlos_index);
+	}
 
 	/* Top the ring up rather than replacing only what came back. The
 	 * firmware holds one buffer per connection it accelerates, for the
