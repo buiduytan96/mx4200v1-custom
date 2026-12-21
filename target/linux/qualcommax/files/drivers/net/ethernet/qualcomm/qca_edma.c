@@ -3761,7 +3761,8 @@ static netdev_tx_t edma_xmit_frame(struct edma_queue *q, struct sk_buff *skb,
 	    edma_tx_fraglist(skb, skb_network_offset(skb)))
 		goto drop;
 
-	if (edma_tx_needs_linearize(skb) && skb_linearize(skb))
+	if (skb_is_nonlinear(skb) && edma_tx_needs_linearize(skb) &&
+	    skb_linearize(skb))
 		goto drop;
 
 	/* skb_padto() zero-fills the tailroom but leaves the tail where it
