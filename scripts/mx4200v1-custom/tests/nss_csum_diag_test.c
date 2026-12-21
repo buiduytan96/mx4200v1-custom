@@ -328,6 +328,11 @@ static unsigned long jiffies = 0x12345678UL;
 #include "nss_csum_diag.h"
 #undef skb_checksum
 
+_Static_assert(sizeof(struct nss_csum_diag_batch) <= 16,
+	       "compact batch must not embed counter array");
+_Static_assert(NSS_CSUM_DIAG_NO_OUTCOME == 0,
+	       "zeroed batch means no selected outcome");
+
 enum fx_expect {
 	FX_MATCH = 0,
 	FX_FP,
@@ -364,6 +369,17 @@ static void expect_int(const char *name, const char *what, long long got,
 		fail(name, msg);
 	}
 }
+static void expect_u64(const char *name, const char *what, u64 got, u64 want)
+{
+	char msg[192];
+
+	if (got != want) {
+		snprintf(msg, sizeof(msg), "%s got %llu want %llu",
+			 what, (unsigned long long)got,
+			 (unsigned long long)want);
+		fail(name, msg);
+	}
+}
 static void emit_cb(void *ctx, const char *key, u64 value)
 {
 	struct capture *c = ctx;
@@ -380,6 +396,76 @@ static void render(const struct nss_csum_diag *d, struct capture *c)
 {
 	memset(c, 0, sizeof(*c));
 	nss_csum_diag_emit(d, emit_cb, c);
+}
+static void init_batch(struct nss_csum_diag_batch *b, u32 sample_at)
+{
+	memset(b, 0, sizeof(*b));
+	b->outcome = NSS_CSUM_DIAG_NO_OUTCOME;
+	b->sample_at = sample_at;
+}
+static void flush_into_fresh(const struct nss_csum_diag_batch *b,
+			     struct nss_csum_diag_snapshot *snap)
+{
+	struct nss_csum_diag d;
+
+	memset(&d, 0, sizeof(d));
+	nss_csum_diag_init(&d);
+	nss_csum_diag_flush(&d, 0, b);
+	nss_csum_diag_read(&d, snap);
+}
+struct ref_batch {
+	u64 count[NSS_CSUM_DIAG_COUNTERS];
+	u32 sample_at;
+	u32 raw_seen;
+};
+static void ref_flush(struct nss_csum_diag *diag, int queue,
+		      const struct ref_batch *batch)
+{
+	unsigned int c;
+
+	if (queue < 0 || queue >= NSS_CSUM_DIAG_QUEUES)
+		return;
+	for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++) {
+		u64 add = batch->count[c];
+		u64 val;
+
+		if (c == NSS_CSUM_DIAG_PACKETS_SEEN)
+			add += batch->raw_seen;
+		if (!add)
+			continue;
+		val = READ_ONCE(diag->q[queue].count[c]);
+		WRITE_ONCE(diag->q[queue].count[c], val + add);
+	}
+}
+static void expect_emitted_equal(const char *name,
+				 const struct nss_csum_diag *a,
+				 const struct nss_csum_diag *b)
+{
+	struct nss_csum_diag_snapshot sa, sb;
+	struct capture ca, cb;
+	unsigned int q, c;
+
+	nss_csum_diag_read(a, &sa);
+	nss_csum_diag_read(b, &sb);
+	for (q = 0; q < NSS_CSUM_DIAG_QUEUES; q++) {
+		for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++) {
+			if (sa.q[q][c] != sb.q[q][c]) {
+				char msg[192];
+
+				snprintf(msg, sizeof(msg),
+					 "q%u %s got %llu ref %llu", q,
+					 nss_csum_diag_field_keys[c],
+					 (unsigned long long)sa.q[q][c],
+					 (unsigned long long)sb.q[q][c]);
+				fail(name, msg);
+				return;
+			}
+		}
+	}
+	render(a, &ca);
+	render(b, &cb);
+	if (ca.len != cb.len || memcmp(ca.buf, cb.buf, ca.len) != 0)
+		fail(name, "emitted v2 output differs from baseline");
 }
 static int get_val(const struct capture *c, const char *key, u64 *out)
 {
@@ -536,6 +622,7 @@ static void case_fixtures(void)
 		const struct nss_csum_diag_fixture *f =
 			&nss_csum_diag_fixtures[i];
 		struct nss_csum_diag_batch batch;
+		struct nss_csum_diag_snapshot snap;
 		struct sk_buff skb, before;
 		u8 *owned, *snapshot;
 		unsigned int c;
@@ -580,15 +667,21 @@ static void case_fixtures(void)
 		if (want < 0) {
 			fail(f->name, "no expected counter");
 		} else {
-			for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++) {
-				u64 exp = (c == (unsigned int)want ||
-					   c == NSS_CSUM_DIAG_SELECTED) ? 1 : 0;
-
-				expect_int(f->name, nss_csum_diag_field_keys[c],
-					   batch.count[c], exp);
-			}
+			expect_int(f->name, "compact outcome", batch.outcome,
+				   want);
 			expect_int(f->name, "raw packet position",
 				   batch.raw_seen, 1);
+			flush_into_fresh(&batch, &snap);
+			for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++) {
+				u64 exp = (c == (unsigned int)want ||
+					   c == NSS_CSUM_DIAG_SELECTED ||
+					   c == NSS_CSUM_DIAG_PACKETS_SEEN) ?
+					  1 : 0;
+
+				expect_u64(f->name,
+					   nss_csum_diag_field_keys[c],
+					   snap.q[0][c], exp);
+			}
 		}
 		free(snapshot);
 		free(owned);
@@ -612,62 +705,93 @@ static void case_metadata_exclusions(void)
 	const struct nss_csum_diag_fixture *f =
 		fixture_by_name("ipv4_good_set");
 	struct nss_csum_diag_batch batch;
+	struct nss_csum_diag d;
+	struct nss_csum_diag_snapshot snap;
 	struct sk_buff skb;
 	u8 *owned;
+
+	memset(&d, 0, sizeof(d));
+	nss_csum_diag_init(&d);
 
 	skb = fixture_skb(f->frame, f->len, &owned);
 	/* Order: non-linear first, then checksum state, then VLAN/tunnel. */
 	skb.data_len = 1;
-	memset(&batch, 0, sizeof(batch));
-	batch.sample_at = 0;
+	init_batch(&batch, 0);
 	nss_csum_diag_check(&batch, &skb, 0x0002);
+	expect_int("nonlinear", "outcome", batch.outcome,
+		   NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR);
+	nss_csum_diag_flush(&d, 0, &batch);
+	nss_csum_diag_read(&d, &snap);
 	expect_int("nonlinear", "skip nonlinear",
-		   batch.count[NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR], 1);
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR], 1);
 	expect_int("nonlinear", "selected",
-		   batch.count[NSS_CSUM_DIAG_SELECTED], 1);
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED], 1);
 	expect_int("nonlinear", "no sample",
-		   batch.count[NSS_CSUM_DIAG_V4_MATCH] +
-		   batch.count[NSS_CSUM_DIAG_V4_SET_SW_BAD] +
-		   batch.count[NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD], 0);
+		   snap.q[0][NSS_CSUM_DIAG_V4_MATCH] +
+		   snap.q[0][NSS_CSUM_DIAG_V4_SET_SW_BAD] +
+		   snap.q[0][NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD], 0);
 
 	skb = fixture_skb(f->frame, f->len, &owned);
 	skb.ip_summed = CHECKSUM_COMPLETE;
-	batch.sample_at = batch.raw_seen;
+	init_batch(&batch, 0);
 	nss_csum_diag_check(&batch, &skb, 0x0002);
+	expect_int("state", "complete outcome", batch.outcome,
+		   NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE);
+	nss_csum_diag_flush(&d, 0, &batch);
+	nss_csum_diag_read(&d, &snap);
 	expect_int("state", "skip complete",
-		   batch.count[NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE], 1);
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE], 1);
 	skb.ip_summed = CHECKSUM_UNNECESSARY;
-	batch.sample_at = batch.raw_seen;
+	init_batch(&batch, 0);
 	nss_csum_diag_check(&batch, &skb, 0x0002);
+	expect_int("state", "unnecessary outcome", batch.outcome,
+		   NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE);
+	nss_csum_diag_flush(&d, 0, &batch);
+	nss_csum_diag_read(&d, &snap);
 	expect_int("state", "skip unnecessary",
-		   batch.count[NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE], 2);
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE], 2);
 	skb.ip_summed = CHECKSUM_PARTIAL;
-	batch.sample_at = batch.raw_seen;
+	init_batch(&batch, 0);
 	nss_csum_diag_check(&batch, &skb, 0x0002);
+	expect_int("state", "partial outcome", batch.outcome,
+		   NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE);
+	nss_csum_diag_flush(&d, 0, &batch);
+	nss_csum_diag_read(&d, &snap);
 	expect_int("state", "skip partial",
-		   batch.count[NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE], 3);
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE], 3);
 
 	skb = fixture_skb(f->frame, f->len, &owned);
 	skb.vlan_tci = VLAN_TAG_PRESENT;
-	batch.sample_at = batch.raw_seen;
+	init_batch(&batch, 0);
 	nss_csum_diag_check(&batch, &skb, 0x0002);
+	expect_int("vlan", "tag outcome", batch.outcome,
+		   NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL);
+	nss_csum_diag_flush(&d, 0, &batch);
+	nss_csum_diag_read(&d, &snap);
 	expect_int("vlan", "skip vlan tag",
-		   batch.count[NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL], 1);
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL], 1);
 	skb.vlan_tci = 0;
 	skb.encapsulation = true;
-	batch.sample_at = batch.raw_seen;
+	init_batch(&batch, 0);
 	nss_csum_diag_check(&batch, &skb, 0x0002);
+	expect_int("vlan", "encap outcome", batch.outcome,
+		   NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL);
+	nss_csum_diag_flush(&d, 0, &batch);
+	nss_csum_diag_read(&d, &snap);
 	expect_int("vlan", "skip encap",
-		   batch.count[NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL], 2);
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL], 2);
 
 	skb = fixture_skb(f->frame, f->len, &owned);
 	skb.data = NULL;
 	skb.len = 0;
-	memset(&batch, 0, sizeof(batch));
-	batch.sample_at = 0;
+	init_batch(&batch, 0);
 	nss_csum_diag_check(&batch, &skb, 0x0002);
+	expect_int("null-data", "outcome", batch.outcome,
+		   NSS_CSUM_DIAG_SELECTED_SKIP_SHORT);
+	nss_csum_diag_flush(&d, 0, &batch);
+	nss_csum_diag_read(&d, &snap);
 	expect_int("null-data", "skip short",
-		   batch.count[NSS_CSUM_DIAG_SELECTED_SKIP_SHORT], 1);
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED_SKIP_SHORT], 1);
 	expect_int("null-data", "no oob", trace_oob_calls, 0);
 }
 
@@ -783,12 +907,24 @@ static void case_no_sample_match_and_accessors(void)
 	nss_csum_diag_check(&b, &skb, good->flags);
 	expect_int("no-sample", "no checksum call", trace_checksum_calls - r0, 0);
 	expect_int("no-sample", "raw position", b.raw_seen, 1);
-	expect_int("no-sample", "selected", b.count[NSS_CSUM_DIAG_SELECTED], 0);
-	expect_int("no-sample", "packets_seen deferred",
-		   b.count[NSS_CSUM_DIAG_PACKETS_SEEN], 0);
-	expect_int("no-sample", "not sampled", b.count[NSS_CSUM_DIAG_V4_MATCH] +
-		   b.count[NSS_CSUM_DIAG_V4_SET_SW_BAD] +
-		   b.count[NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD], 0);
+	expect_int("no-sample", "outcome", b.outcome,
+		   NSS_CSUM_DIAG_NO_OUTCOME);
+	{
+		struct nss_csum_diag_snapshot snap_ns;
+
+		flush_into_fresh(&b, &snap_ns);
+		expect_int("no-sample", "packets_seen",
+			   snap_ns.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 1);
+		expect_int("no-sample", "selected",
+			   snap_ns.q[0][NSS_CSUM_DIAG_SELECTED], 0);
+		expect_int("no-sample", "not sampled",
+			   snap_ns.q[0][NSS_CSUM_DIAG_V4_MATCH] +
+			   snap_ns.q[0][NSS_CSUM_DIAG_V4_SET_SW_BAD] +
+			   snap_ns.q[0][NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD] +
+			   snap_ns.q[0][NSS_CSUM_DIAG_V6_MATCH] +
+			   snap_ns.q[0][NSS_CSUM_DIAG_V6_SET_SW_BAD] +
+			   snap_ns.q[0][NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD], 0);
+	}
 	render(&d, &c);
 	expect_val(&c, "no-sample", "verdict", NSS_CSUM_DIAG_VERDICT_NO_SAMPLE);
 	check_emit_schema(&c, "no-sample");
@@ -797,8 +933,7 @@ static void case_no_sample_match_and_accessors(void)
 	b.sample_at = 0;
 	nss_csum_diag_check(&b, &skb, good->flags);
 	expect_int("match", "checksum call", trace_checksum_calls - r0, 1);
-	expect_int("match", "selected", b.count[NSS_CSUM_DIAG_SELECTED], 1);
-	expect_int("match", "match counted", b.count[NSS_CSUM_DIAG_V4_MATCH], 1);
+	expect_int("match", "outcome", b.outcome, NSS_CSUM_DIAG_V4_MATCH);
 	expect_int("match", "raw position", b.raw_seen, 1);
 	r0 = access_read_calls;
 	w0 = access_write_calls;
@@ -825,6 +960,7 @@ static void case_no_sample_match_and_accessors(void)
 	b.sample_at = 0;
 	skb = fixture_skb(bad->frame, bad->len, &owned);
 	nss_csum_diag_check(&b, &skb, bad->flags);
+	expect_int("fp", "outcome", b.outcome, NSS_CSUM_DIAG_V4_SET_SW_BAD);
 	nss_csum_diag_flush(&d, 0, &b);
 	render(&d, &c);
 	expect_val(&c, "fp", "verdict", NSS_CSUM_DIAG_VERDICT_MISMATCH);
@@ -835,6 +971,7 @@ static void case_no_sample_match_and_accessors(void)
 	b.sample_at = 0;
 	skb = fixture_skb(goodclear->frame, goodclear->len, &owned);
 	nss_csum_diag_check(&b, &skb, goodclear->flags);
+	expect_int("fn", "outcome", b.outcome, NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD);
 	nss_csum_diag_flush(&d, 0, &b);
 	render(&d, &c);
 	expect_val(&c, "fn", "false_negative_total", 1);
@@ -849,6 +986,17 @@ static void case_no_sample_match_and_accessors(void)
 	nss_csum_diag_flush(&d, NSS_CSUM_DIAG_QUEUES, &b);
 	expect_int("flush-empty", "reads", access_read_calls - r0, 0);
 	expect_int("flush-empty", "writes", access_write_calls - w0, 0);
+
+	/* Invalid queue with a non-empty batch must also be ignored. */
+	init_batch(&b, 0);
+	b.raw_seen = 3;
+	b.outcome = NSS_CSUM_DIAG_V4_MATCH;
+	r0 = access_read_calls;
+	w0 = access_write_calls;
+	nss_csum_diag_flush(&d, -1, &b);
+	nss_csum_diag_flush(&d, NSS_CSUM_DIAG_QUEUES, &b);
+	expect_int("flush-invalid-nonempty", "reads", access_read_calls - r0, 0);
+	expect_int("flush-invalid-nonempty", "writes", access_write_calls - w0, 0);
 
 	r0 = access_read_calls;
 	w0 = access_write_calls;
@@ -920,16 +1068,26 @@ static void case_poll_advance_and_one_sample_per_batch(void)
 
 	/* At most one software checksum per batch, even with sample_at=0. */
 	skb = fixture_skb(good->frame, good->len, &owned);
-	memset(&b, 0, sizeof(b));
-	b.sample_at = 0;
+	init_batch(&b, 0);
 	r0 = trace_checksum_calls;
 	for (i = 0; i < 5; i++)
 		nss_csum_diag_check(&b, &skb, good->flags);
 	expect_int("one-sample", "checksum calls",
 		   trace_checksum_calls - r0, 1);
 	expect_int("one-sample", "raw positions", b.raw_seen, 5);
-	expect_int("one-sample", "selected", b.count[NSS_CSUM_DIAG_SELECTED], 1);
-	expect_int("one-sample", "match", b.count[NSS_CSUM_DIAG_V4_MATCH], 1);
+	expect_int("one-sample", "outcome", b.outcome,
+		   NSS_CSUM_DIAG_V4_MATCH);
+	{
+		struct nss_csum_diag_snapshot snap;
+
+		flush_into_fresh(&b, &snap);
+		expect_int("one-sample", "selected",
+			   snap.q[0][NSS_CSUM_DIAG_SELECTED], 1);
+		expect_int("one-sample", "match",
+			   snap.q[0][NSS_CSUM_DIAG_V4_MATCH], 1);
+		expect_int("one-sample", "packets_seen",
+			   snap.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 5);
+	}
 }
 
 static void case_raw_positions_64_126_no_clamp(void)
@@ -937,6 +1095,7 @@ static void case_raw_positions_64_126_no_clamp(void)
 	const struct nss_csum_diag_fixture *good =
 		fixture_by_name("ipv4_good_set");
 	struct nss_csum_diag_batch b;
+	struct nss_csum_diag_snapshot snap;
 	struct sk_buff skb;
 	u8 *owned;
 	long r0;
@@ -945,68 +1104,78 @@ static void case_raw_positions_64_126_no_clamp(void)
 	skb = fixture_skb(good->frame, good->len, &owned);
 
 	/* Position 64 was unreachable with the old 6-bit mask. */
-	memset(&b, 0, sizeof(b));
-	b.sample_at = 64;
+	init_batch(&b, 64);
 	r0 = trace_checksum_calls;
 	for (i = 0; i < 64; i++)
 		nss_csum_diag_check(&b, &skb, good->flags);
 	expect_int("pos64", "raw_seen before", b.raw_seen, 64);
-	expect_int("pos64", "not selected early", b.count[NSS_CSUM_DIAG_SELECTED], 0);
+	expect_int("pos64", "not selected early", b.outcome,
+		   NSS_CSUM_DIAG_NO_OUTCOME);
 	expect_int("pos64", "no checksum early", trace_checksum_calls - r0, 0);
 	nss_csum_diag_check(&b, &skb, good->flags);
 	expect_int("pos64", "raw_seen after", b.raw_seen, 65);
-	expect_int("pos64", "selected", b.count[NSS_CSUM_DIAG_SELECTED], 1);
-	expect_int("pos64", "match", b.count[NSS_CSUM_DIAG_V4_MATCH], 1);
+	expect_int("pos64", "outcome", b.outcome, NSS_CSUM_DIAG_V4_MATCH);
 	expect_int("pos64", "one checksum", trace_checksum_calls - r0, 1);
+	flush_into_fresh(&b, &snap);
+	expect_int("pos64", "flush selected",
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED], 1);
+	expect_int("pos64", "flush match",
+		   snap.q[0][NSS_CSUM_DIAG_V4_MATCH], 1);
+	expect_int("pos64", "flush packets_seen",
+		   snap.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 65);
 
 	/* Last usable ring position 126. */
-	memset(&b, 0, sizeof(b));
-	b.sample_at = 126;
+	init_batch(&b, 126);
 	r0 = trace_checksum_calls;
 	for (i = 0; i < 126; i++)
 		nss_csum_diag_check(&b, &skb, good->flags);
 	expect_int("pos126", "raw_seen before", b.raw_seen, 126);
-	expect_int("pos126", "not selected early", b.count[NSS_CSUM_DIAG_SELECTED], 0);
+	expect_int("pos126", "not selected early", b.outcome,
+		   NSS_CSUM_DIAG_NO_OUTCOME);
 	expect_int("pos126", "no checksum early", trace_checksum_calls - r0, 0);
 	nss_csum_diag_check(&b, &skb, good->flags);
 	expect_int("pos126", "raw_seen after", b.raw_seen, 127);
-	expect_int("pos126", "selected", b.count[NSS_CSUM_DIAG_SELECTED], 1);
-	expect_int("pos126", "match", b.count[NSS_CSUM_DIAG_V4_MATCH], 1);
+	expect_int("pos126", "outcome", b.outcome, NSS_CSUM_DIAG_V4_MATCH);
 	expect_int("pos126", "one checksum", trace_checksum_calls - r0, 1);
+	flush_into_fresh(&b, &snap);
+	expect_int("pos126", "flush selected",
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED], 1);
+	expect_int("pos126", "flush match",
+		   snap.q[0][NSS_CSUM_DIAG_V4_MATCH], 1);
+	expect_int("pos126", "flush packets_seen",
+		   snap.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 127);
 
 	/* sample_at=127 is valid but beyond 127 usable descriptors: no clamp. */
-	memset(&b, 0, sizeof(b));
-	b.sample_at = 127;
+	init_batch(&b, 127);
 	r0 = trace_checksum_calls;
 	for (i = 0; i < 127; i++)
 		nss_csum_diag_check(&b, &skb, good->flags);
 	expect_int("no-clamp", "sample_at127 raw_seen", b.raw_seen, 127);
-	expect_int("no-clamp", "sample_at127 selected",
-		   b.count[NSS_CSUM_DIAG_SELECTED], 0);
+	expect_int("no-clamp", "sample_at127 outcome", b.outcome,
+		   NSS_CSUM_DIAG_NO_OUTCOME);
 	expect_int("no-clamp", "sample_at127 no checksum",
 		   trace_checksum_calls - r0, 0);
-	expect_int("no-clamp", "sample_at127 no outcome",
-		   b.count[NSS_CSUM_DIAG_V4_MATCH] +
-		   b.count[NSS_CSUM_DIAG_V4_SET_SW_BAD] +
-		   b.count[NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD], 0);
+	flush_into_fresh(&b, &snap);
+	expect_int("no-clamp", "sample_at127 flush packets",
+		   snap.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 127);
+	expect_int("no-clamp", "sample_at127 flush selected",
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED], 0);
 
 	/* Short poll: sample_at >= count is never forced to the last packet. */
-	memset(&b, 0, sizeof(b));
-	b.sample_at = 3;
+	init_batch(&b, 3);
 	r0 = trace_checksum_calls;
 	for (i = 0; i < 3; i++)
 		nss_csum_diag_check(&b, &skb, good->flags);
-	expect_int("no-clamp", "index==count selected",
-		   b.count[NSS_CSUM_DIAG_SELECTED], 0);
+	expect_int("no-clamp", "index==count outcome", b.outcome,
+		   NSS_CSUM_DIAG_NO_OUTCOME);
 	expect_int("no-clamp", "index==count no checksum",
 		   trace_checksum_calls - r0, 0);
 	expect_int("no-clamp", "index==count raw_seen", b.raw_seen, 3);
-	memset(&b, 0, sizeof(b));
-	b.sample_at = 5;
+	init_batch(&b, 5);
 	for (i = 0; i < 2; i++)
 		nss_csum_diag_check(&b, &skb, good->flags);
-	expect_int("no-clamp", "index>count selected",
-		   b.count[NSS_CSUM_DIAG_SELECTED], 0);
+	expect_int("no-clamp", "index>count outcome", b.outcome,
+		   NSS_CSUM_DIAG_NO_OUTCOME);
 	expect_int("no-clamp", "index>count raw_seen", b.raw_seen, 2);
 
 	free(owned);
@@ -1025,11 +1194,12 @@ static void *writer_thread(void *arg)
 	for (i = 0; i < 4000; i++) {
 		struct nss_csum_diag_batch b;
 
-		memset(&b, 0, sizeof(b));
+		init_batch(&b, 0);
+		b.raw_seen = (u32)(a->q + 1);
 		if (a->q == 3)
-			b.count[NSS_CSUM_DIAG_V6_SET_SW_BAD] = 2;
+			b.outcome = NSS_CSUM_DIAG_V6_SET_SW_BAD;
 		else
-			b.count[NSS_CSUM_DIAG_V4_MATCH] = (u64)(a->q + 1);
+			b.outcome = NSS_CSUM_DIAG_V4_MATCH;
 		nss_csum_diag_flush(a->d, a->q, &b);
 	}
 	return NULL;
@@ -1073,10 +1243,264 @@ static void case_concurrency_order(void)
 	pthread_join(r, NULL);
 	nss_csum_diag_read(&d, &snap);
 	expect_int("concurrency", "q0 match", snap.q[0][NSS_CSUM_DIAG_V4_MATCH], 4000);
-	expect_int("concurrency", "q1 match", snap.q[1][NSS_CSUM_DIAG_V4_MATCH], 8000);
-	expect_int("concurrency", "q2 match", snap.q[2][NSS_CSUM_DIAG_V4_MATCH], 12000);
-	expect_int("concurrency", "q3 fp", snap.q[3][NSS_CSUM_DIAG_V6_SET_SW_BAD], 8000);
+	expect_int("concurrency", "q1 match", snap.q[1][NSS_CSUM_DIAG_V4_MATCH], 4000);
+	expect_int("concurrency", "q2 match", snap.q[2][NSS_CSUM_DIAG_V4_MATCH], 4000);
+	expect_int("concurrency", "q3 fp", snap.q[3][NSS_CSUM_DIAG_V6_SET_SW_BAD], 4000);
+	expect_int("concurrency", "q0 selected", snap.q[0][NSS_CSUM_DIAG_SELECTED], 4000);
+	expect_int("concurrency", "q0 packets", snap.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 4000);
+	expect_int("concurrency", "q1 packets", snap.q[1][NSS_CSUM_DIAG_PACKETS_SEEN], 8000);
+	expect_int("concurrency", "q2 packets", snap.q[2][NSS_CSUM_DIAG_PACKETS_SEEN], 12000);
+	expect_int("concurrency", "q3 packets", snap.q[3][NSS_CSUM_DIAG_PACKETS_SEEN], 16000);
 	expect_int("concurrency", "q0 other untouched", snap.q[0][NSS_CSUM_DIAG_V6_SET_SW_BAD], 0);
+}
+
+static void case_baseline_equivalence_and_overflow(void)
+{
+	const struct nss_csum_diag_fixture *good =
+		fixture_by_name("ipv4_good_set");
+	const struct nss_csum_diag_fixture *udp =
+		fixture_by_name("ipv4_udp_like");
+	const struct nss_csum_diag_fixture *v6good =
+		fixture_by_name("ipv6_good_set");
+	struct nss_csum_diag_batch b;
+	struct nss_csum_diag d_new, d_ref;
+	struct ref_batch rb;
+	struct sk_buff skb_good, skb_udp, skb_v6;
+	u8 *owned_good, *owned_udp, *owned_v6;
+	unsigned int i;
+
+#define RESET_PAIR() do { \
+	memset(&d_new, 0, sizeof(d_new)); \
+	memset(&d_ref, 0, sizeof(d_ref)); \
+	nss_csum_diag_init(&d_new); \
+	nss_csum_diag_init(&d_ref); \
+	memset(&rb, 0, sizeof(rb)); \
+} while (0)
+
+	skb_good = fixture_skb(good->frame, good->len, &owned_good);
+	skb_udp = fixture_skb(udp->frame, udp->len, &owned_udp);
+	skb_v6 = fixture_skb(v6good->frame, v6good->len, &owned_v6);
+
+	/* Empty poll: no packets and no sample. */
+	RESET_PAIR();
+	init_batch(&b, 0);
+	nss_csum_diag_flush(&d_new, 0, &b);
+	ref_flush(&d_ref, 0, &rb);
+	expect_emitted_equal("baseline-0", &d_new, &d_ref);
+	expect_u64("baseline-0", "packets",
+		   d_new.q[0].count[NSS_CSUM_DIAG_PACKETS_SEEN], 0);
+	expect_u64("baseline-0", "selected",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED], 0);
+
+	/* One packet selected: IPv4 match. */
+	RESET_PAIR();
+	init_batch(&b, 0);
+	nss_csum_diag_check(&b, &skb_good, good->flags);
+	expect_int("baseline-1", "outcome", b.outcome,
+		   NSS_CSUM_DIAG_V4_MATCH);
+	rb.count[NSS_CSUM_DIAG_SELECTED] = 1;
+	rb.count[NSS_CSUM_DIAG_V4_MATCH] = 1;
+	rb.raw_seen = 1;
+	nss_csum_diag_flush(&d_new, 0, &b);
+	ref_flush(&d_ref, 0, &rb);
+	expect_emitted_equal("baseline-1", &d_new, &d_ref);
+	expect_u64("baseline-1", "packets",
+		   d_new.q[0].count[NSS_CSUM_DIAG_PACKETS_SEEN], 1);
+	expect_u64("baseline-1", "selected",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED], 1);
+	expect_u64("baseline-1", "match",
+		   d_new.q[0].count[NSS_CSUM_DIAG_V4_MATCH], 1);
+
+	/* One packet unselected. */
+	RESET_PAIR();
+	init_batch(&b, 1);
+	nss_csum_diag_check(&b, &skb_good, good->flags);
+	expect_int("baseline-1-unselected", "outcome", b.outcome,
+		   NSS_CSUM_DIAG_NO_OUTCOME);
+	rb.raw_seen = 1;
+	nss_csum_diag_flush(&d_new, 0, &b);
+	ref_flush(&d_ref, 0, &rb);
+	expect_emitted_equal("baseline-1-unselected", &d_new, &d_ref);
+	expect_u64("baseline-1-unselected", "packets",
+		   d_new.q[0].count[NSS_CSUM_DIAG_PACKETS_SEEN], 1);
+	expect_u64("baseline-1-unselected", "selected",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED], 0);
+
+	/* 64 packets, selected position 63 with a fail-closed skip. */
+	RESET_PAIR();
+	init_batch(&b, 63);
+	for (i = 0; i < 64; i++)
+		nss_csum_diag_check(&b, &skb_udp, udp->flags);
+	expect_int("baseline-64-skip", "outcome", b.outcome,
+		   NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL);
+	rb.count[NSS_CSUM_DIAG_SELECTED] = 1;
+	rb.count[NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL] = 1;
+	rb.raw_seen = 64;
+	nss_csum_diag_flush(&d_new, 0, &b);
+	ref_flush(&d_ref, 0, &rb);
+	expect_emitted_equal("baseline-64-skip", &d_new, &d_ref);
+	expect_u64("baseline-64-skip", "packets",
+		   d_new.q[0].count[NSS_CSUM_DIAG_PACKETS_SEEN], 64);
+	expect_u64("baseline-64-skip", "selected",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED], 1);
+	expect_u64("baseline-64-skip", "skip_protocol",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL], 1);
+
+	/* 127 packets, selected position 126. */
+	RESET_PAIR();
+	init_batch(&b, 126);
+	for (i = 0; i < 127; i++)
+		nss_csum_diag_check(&b, &skb_v6, v6good->flags);
+	expect_int("baseline-127", "outcome", b.outcome,
+		   NSS_CSUM_DIAG_V6_MATCH);
+	rb.count[NSS_CSUM_DIAG_SELECTED] = 1;
+	rb.count[NSS_CSUM_DIAG_V6_MATCH] = 1;
+	rb.raw_seen = 127;
+	nss_csum_diag_flush(&d_new, 0, &b);
+	ref_flush(&d_ref, 0, &rb);
+	expect_emitted_equal("baseline-127", &d_new, &d_ref);
+	expect_u64("baseline-127", "packets",
+		   d_new.q[0].count[NSS_CSUM_DIAG_PACKETS_SEEN], 127);
+	expect_u64("baseline-127", "selected",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED], 1);
+	expect_u64("baseline-127", "match_v6",
+		   d_new.q[0].count[NSS_CSUM_DIAG_V6_MATCH], 1);
+
+	/* 127 packets with sample_at 127: no clamp, no sample. */
+	RESET_PAIR();
+	init_batch(&b, 127);
+	for (i = 0; i < 127; i++)
+		nss_csum_diag_check(&b, &skb_good, good->flags);
+	expect_int("baseline-127-unselected", "outcome", b.outcome,
+		   NSS_CSUM_DIAG_NO_OUTCOME);
+	rb.raw_seen = 127;
+	nss_csum_diag_flush(&d_new, 0, &b);
+	ref_flush(&d_ref, 0, &rb);
+	expect_emitted_equal("baseline-127-unselected", &d_new, &d_ref);
+	expect_u64("baseline-127-unselected", "packets",
+		   d_new.q[0].count[NSS_CSUM_DIAG_PACKETS_SEEN], 127);
+	expect_u64("baseline-127-unselected", "selected",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED], 0);
+
+	/* u64 counter overflow wraps exactly like the old counter array. */
+	RESET_PAIR();
+	for (i = 0; i < NSS_CSUM_DIAG_COUNTERS; i++) {
+		u64 v = ~(u64)0 - (u64)(i % 3);
+
+		d_new.q[0].count[i] = v;
+		d_ref.q[0].count[i] = v;
+	}
+	init_batch(&b, 0);
+	for (i = 0; i < 5; i++)
+		nss_csum_diag_check(&b, &skb_good, good->flags);
+	rb.count[NSS_CSUM_DIAG_SELECTED] = 1;
+	rb.count[NSS_CSUM_DIAG_V4_MATCH] = 1;
+	rb.raw_seen = 5;
+	nss_csum_diag_flush(&d_new, 0, &b);
+	ref_flush(&d_ref, 0, &rb);
+	expect_emitted_equal("baseline-overflow", &d_new, &d_ref);
+	expect_u64("baseline-overflow", "packets wraps",
+		   d_new.q[0].count[NSS_CSUM_DIAG_PACKETS_SEEN], 4);
+	expect_u64("baseline-overflow", "selected wraps",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED], ~(u64)0);
+	expect_u64("baseline-overflow", "match wraps",
+		   d_new.q[0].count[NSS_CSUM_DIAG_V4_MATCH],
+		   ~(u64)0 - 1);
+
+	/* Full u32 raw_seen addition matches the baseline. */
+	RESET_PAIR();
+	init_batch(&b, 0);
+	b.raw_seen = ~(u32)0;
+	b.outcome = NSS_CSUM_DIAG_V4_MATCH;
+	rb.count[NSS_CSUM_DIAG_SELECTED] = 1;
+	rb.count[NSS_CSUM_DIAG_V4_MATCH] = 1;
+	rb.raw_seen = ~(u32)0;
+	nss_csum_diag_flush(&d_new, 0, &b);
+	ref_flush(&d_ref, 0, &rb);
+	expect_emitted_equal("baseline-raw-max", &d_new, &d_ref);
+	expect_u64("baseline-raw-max", "packets",
+		   d_new.q[0].count[NSS_CSUM_DIAG_PACKETS_SEEN], ~(u32)0);
+	expect_u64("baseline-raw-max", "selected",
+		   d_new.q[0].count[NSS_CSUM_DIAG_SELECTED], 1);
+	expect_u64("baseline-raw-max", "match",
+		   d_new.q[0].count[NSS_CSUM_DIAG_V4_MATCH], 1);
+
+#undef RESET_PAIR
+	free(owned_good);
+	free(owned_udp);
+	free(owned_v6);
+}
+
+static void case_flush_bounds_and_outcome_limit(void)
+{
+	static const u8 invalid_outcome[] = {
+		NSS_CSUM_DIAG_NO_OUTCOME,
+		NSS_CSUM_DIAG_SELECTED,
+		NSS_CSUM_DIAG_COUNTERS,
+		0xff,
+	};
+	struct nss_csum_diag_batch b;
+	struct nss_csum_diag_snapshot snap;
+	struct nss_csum_diag d;
+	unsigned int outcome, i;
+	const unsigned int invalid_count =
+		sizeof(invalid_outcome) / sizeof(*invalid_outcome);
+	long r0, w0;
+
+	memset(&d, 0, sizeof(d));
+	nss_csum_diag_init(&d);
+
+	/* Invalid queue must return before dereferencing the batch. */
+	r0 = access_read_calls;
+	w0 = access_write_calls;
+	nss_csum_diag_flush(&d, -1, NULL);
+	nss_csum_diag_flush(&d, NSS_CSUM_DIAG_QUEUES, NULL);
+	expect_int("flush-bound", "reads", access_read_calls - r0, 0);
+	expect_int("flush-bound", "writes", access_write_calls - w0, 0);
+
+	/* Invalid outcome indices only update packets_seen. */
+	for (i = 0; i < invalid_count; i++) {
+		init_batch(&b, 0);
+		b.raw_seen = 1;
+		b.outcome = invalid_outcome[i];
+		flush_into_fresh(&b, &snap);
+		expect_u64("flush-outcome", "packets",
+			   snap.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 1);
+		expect_u64("flush-outcome", "selected",
+			   snap.q[0][NSS_CSUM_DIAG_SELECTED], 0);
+		for (outcome = NSS_CSUM_DIAG_V4_MATCH;
+		     outcome < NSS_CSUM_DIAG_COUNTERS; outcome++)
+			expect_u64("flush-outcome", "outcome counter",
+				   snap.q[0][outcome], 0);
+	}
+
+	/* Zero raw_seen means no counters at all, even with an outcome set. */
+	init_batch(&b, 0);
+	b.outcome = NSS_CSUM_DIAG_V4_MATCH;
+	flush_into_fresh(&b, &snap);
+	expect_u64("flush-no-raw", "packets",
+		   snap.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 0);
+	expect_u64("flush-no-raw", "selected",
+		   snap.q[0][NSS_CSUM_DIAG_SELECTED], 0);
+	expect_u64("flush-no-raw", "match",
+		   snap.q[0][NSS_CSUM_DIAG_V4_MATCH], 0);
+
+	/* Every defined outcome index is accepted exactly once. */
+	for (outcome = NSS_CSUM_DIAG_V4_MATCH;
+	     outcome < NSS_CSUM_DIAG_COUNTERS; outcome++) {
+		init_batch(&b, 0);
+		b.raw_seen = 1;
+		b.outcome = (u8)outcome;
+		flush_into_fresh(&b, &snap);
+		expect_u64("flush-outcome-valid", "packets",
+			   snap.q[0][NSS_CSUM_DIAG_PACKETS_SEEN], 1);
+		expect_u64("flush-outcome-valid", "selected",
+			   snap.q[0][NSS_CSUM_DIAG_SELECTED], 1);
+		for (i = NSS_CSUM_DIAG_V4_MATCH;
+		     i < NSS_CSUM_DIAG_COUNTERS; i++)
+			expect_u64("flush-outcome-valid", "counter",
+				   snap.q[0][i], i == outcome ? 1 : 0);
+	}
 }
 
 int main(void)
@@ -1087,6 +1511,8 @@ int main(void)
 	case_poll_advance_and_one_sample_per_batch();
 	case_raw_positions_64_126_no_clamp();
 	case_concurrency_order();
+	case_baseline_equivalence_and_overflow();
+	case_flush_bounds_and_outcome_limit();
 	if (trace_oob_calls) {
 		printf("oob calls=%d\n", trace_oob_calls);
 		fail("final", "out-of-bounds checksum call occurred");
@@ -1097,6 +1523,7 @@ int main(void)
 	}
 	puts("NSS-CSUM-DIAG UNIT OK: v2 raw 1/128 mask127, positions 64..126, no clamp,");
 	puts("  IPv4/v6 valid/bad FP/FN, fail-closed, skb unchanged, max one sample/batch,");
-	puts("  READ_ONCE/WRITE_ONCE flush/reset, concurrency/order, no identifiers");
+	puts("  compact outcome index matches v2 baseline, overflow, READ_ONCE/WRITE_ONCE,");
+	puts("  concurrency/order, no identifiers");
 	return 0;
 }

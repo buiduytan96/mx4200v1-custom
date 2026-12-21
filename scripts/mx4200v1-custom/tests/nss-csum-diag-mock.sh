@@ -105,7 +105,8 @@ PY
 python3 "$TESTS/nss_refill_extract.py" extract-csum \
 	"$TMP/mut-empty/nss_ring.c" "$TMP/mut-empty/nss_csum_generated.h"
 "$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-	-Wno-sign-compare -I"$TMP/mut-empty" -I"$TMP" -I"$SRC" \
+	-Wno-sign-compare -Wno-maybe-uninitialized \
+	-I"$TMP/mut-empty" -I"$TMP" -I"$SRC" \
 	"$TESTS/nss_csum_diag_harness.c" -o "$TMP/mut-empty/harness_mut"
 set +e
 "$TMP/mut-empty/harness_mut" > "$TMP/mut-empty/normal.log" 2>&1
@@ -202,6 +203,29 @@ need '"selected_skip_protocol"' "$SRC/nss_csum_diag.h" \
 need 'nss_csum_diag_field_keys' "$SRC/nss_csum_diag.h" "fixed output keys"
 need 'static_assert(NSS_RING_ENTRIES <= NSS_CSUM_DIAG_SAMPLE_DIVISOR' \
 	"$SRC/nss_drv.h" "ring/divisor compile-time bound"
+need 'u8 outcome;' "$SRC/nss_csum_diag.h" "single outcome index in batch"
+need '#define NSS_CSUM_DIAG_NO_OUTCOME	0' "$SRC/nss_csum_diag.h" \
+	"no-sample outcome sentinel"
+need '_Static_assert(sizeof(struct nss_csum_diag_batch) <= 16' \
+	"$ROOT/scripts/mx4200v1-custom/tests/nss_csum_diag_test.c" \
+	"compact batch size assertion"
+batch_def=$(sed -n '/struct nss_csum_diag_batch {/,/};/p' "$SRC/nss_csum_diag.h")
+if printf '%s\n' "$batch_def" | grep -q 'count\['; then
+	echo "NSS-CSUM-DIAG MOCK FAILED: batch must not embed counter array" >&2
+	exit 1
+fi
+for fn in poll_advance flush; do
+	block=$(sed -n "/static inline .* nss_csum_diag_${fn}(/,/^}/p" \
+		"$SRC/nss_csum_diag.h")
+	if [ -z "$block" ]; then
+		echo "NSS-CSUM-DIAG MOCK FAILED: missing ${fn} block" >&2
+		exit 1
+	fi
+	if printf '%s\n' "$block" | grep -q 'for ('; then
+		echo "NSS-CSUM-DIAG MOCK FAILED: ${fn} must not scan counters" >&2
+		exit 1
+	fi
+done
 need 'version=2 sample_divisor=128' "$SRC/nss_core.c" \
 	"marker version/sample rate"
 need 'MX4DBG evt=NSS_CSUM_CHECK result=ok file=n2h_csum_check' \

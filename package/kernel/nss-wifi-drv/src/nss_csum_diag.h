@@ -27,6 +27,9 @@
 #define NSS_CSUM_DIAG_VERDICT_MATCH	1
 #define NSS_CSUM_DIAG_VERDICT_MISMATCH	2
 
+/* Batch outcome is the selected counter index; 0 means no sample. */
+#define NSS_CSUM_DIAG_NO_OUTCOME	0
+
 /* Diagnostic-only counters, schema v2: raw-packet indexed sampling.
  *
  * poll_advance draws sample_at uniformly in 0..127 once per queue per poll
@@ -65,11 +68,13 @@ enum nss_csum_diag_counter {
 
 /* raw_seen counts every packet in this poll; flush folds it into the
  * packets_seen counter so the fast path has one counter update per packet.
+ * At most one packet is selected per poll, so the selected outcome is one
+ * counter index (0 when no packet was selected) instead of a counter array.
  */
 struct nss_csum_diag_batch {
-	u64 count[NSS_CSUM_DIAG_COUNTERS];
 	u32 sample_at;
 	u32 raw_seen;
+	u8 outcome;
 };
 
 struct nss_csum_diag_queue {
@@ -146,25 +151,34 @@ static inline u32 nss_csum_diag_poll_advance(const struct nss_csum_diag *diag,
 static inline void nss_csum_diag_flush(struct nss_csum_diag *diag, int queue,
 				       const struct nss_csum_diag_batch *batch)
 {
-	unsigned int c;
+	u8 outcome;
+	u32 raw;
+	u64 val;
 
 	if (queue < 0 || queue >= NSS_CSUM_DIAG_QUEUES)
 		return;
 
-	for (c = 0; c < NSS_CSUM_DIAG_COUNTERS; c++) {
-		u64 add = batch->count[c];
-		u64 val;
+	raw = batch->raw_seen;
+	if (!raw)
+		return;
+	outcome = batch->outcome;
 
-		/* raw_seen counts every packet in this poll without a second
-		 * per-packet counter update on the fast path.
-		 */
-		if (c == NSS_CSUM_DIAG_PACKETS_SEEN)
-			add += batch->raw_seen;
-		if (!add)
-			continue;
-		val = READ_ONCE(diag->q[queue].count[c]);
-		WRITE_ONCE(diag->q[queue].count[c], val + add);
-	}
+	/* raw_seen counts every packet in this poll without a second
+	 * per-packet counter update on the fast path.
+	 */
+	val = READ_ONCE(diag->q[queue].count[NSS_CSUM_DIAG_PACKETS_SEEN]);
+	WRITE_ONCE(diag->q[queue].count[NSS_CSUM_DIAG_PACKETS_SEEN],
+		   val + raw);
+	/* Only selected-outcome counters can be stored here; reject
+	 * NO_OUTCOME (0), SELECTED (1) and out-of-range indices.
+	 */
+	if (outcome < NSS_CSUM_DIAG_V4_MATCH ||
+	    outcome >= NSS_CSUM_DIAG_COUNTERS)
+		return;
+	val = READ_ONCE(diag->q[queue].count[NSS_CSUM_DIAG_SELECTED]);
+	WRITE_ONCE(diag->q[queue].count[NSS_CSUM_DIAG_SELECTED], val + 1);
+	val = READ_ONCE(diag->q[queue].count[outcome]);
+	WRITE_ONCE(diag->q[queue].count[outcome], val + 1);
 }
 
 static inline void nss_csum_diag_read(const struct nss_csum_diag *diag,
@@ -218,57 +232,55 @@ static inline void nss_csum_diag_check(struct nss_csum_diag_batch *batch,
 		    pos >= NSS_CSUM_DIAG_NEVER_SAMPLE)
 			return;
 	}
-	batch->count[NSS_CSUM_DIAG_SELECTED]++;
-
 	if (skb_is_nonlinear(skb)) {
-		batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR]++;
+		batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR;
 		return;
 	}
 	if (skb->ip_summed != CHECKSUM_NONE) {
-		batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE]++;
+		batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_CSUM_STATE;
 		return;
 	}
 	if (skb_vlan_tag_present(skb) || skb->encapsulation ||
 	    skb->protocol == htons(ETH_P_8021Q) ||
 	    skb->protocol == htons(ETH_P_8021AD)) {
-		batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL]++;
+		batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_VLAN_TUNNEL;
 		return;
 	}
 	if (skb->protocol == htons(ETH_P_IP)) {
 		v4 = true;
 		if (!skb->data || skb->len < sizeof(struct iphdr)) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_SHORT]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_SHORT;
 			return;
 		}
 		iph = (const struct iphdr *)skb->data;
 		if (iph->version != 4) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL;
 			return;
 		}
 		if (iph->ihl < 5) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_SHORT]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_SHORT;
 			return;
 		}
 		if (iph->ihl > 5) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_IP_OPTIONS]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_IP_OPTIONS;
 			return;
 		}
 		if (ip_is_fragment(iph)) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_FRAGMENT]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_FRAGMENT;
 			return;
 		}
 		if (iph->protocol != IPPROTO_TCP) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL;
 			return;
 		}
 		l4_off = (unsigned int)iph->ihl * 4;
 		tot = ntohs(iph->tot_len);
 		if (tot < l4_off + sizeof(struct tcphdr)) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_SHORT]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_SHORT;
 			return;
 		}
 		if (tot != skb->len) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_LENGTH]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_LENGTH;
 			return;
 		}
 		l4_len = tot - l4_off;
@@ -277,45 +289,45 @@ static inline void nss_csum_diag_check(struct nss_csum_diag_batch *batch,
 
 		v4 = false;
 		if (!skb->data || skb->len < sizeof(struct ipv6hdr)) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_SHORT]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_SHORT;
 			return;
 		}
 		ip6 = (const struct ipv6hdr *)skb->data;
 		if (ip6->version != 6) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL;
 			return;
 		}
 		if (ip6->nexthdr == IPPROTO_FRAGMENT) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_FRAGMENT]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_FRAGMENT;
 			return;
 		}
 		if (nss_csum_diag_ipv6_ext(ip6->nexthdr)) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_IP_OPTIONS]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_IP_OPTIONS;
 			return;
 		}
 		if (ip6->nexthdr != IPPROTO_TCP) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL;
 			return;
 		}
 		l4_off = sizeof(struct ipv6hdr);
 		plen = ntohs(ip6->payload_len);
 		if (plen < sizeof(struct tcphdr)) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_SHORT]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_SHORT;
 			return;
 		}
 		if (plen + l4_off != skb->len) {
-			batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_LENGTH]++;
+			batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_LENGTH;
 			return;
 		}
 		l4_len = plen;
 	} else {
-		batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL]++;
+		batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_PROTOCOL;
 		return;
 	}
 
 	th = (const struct tcphdr *)(skb->data + l4_off);
 	if (th->doff < 5 || (u32)th->doff * 4 > l4_len) {
-		batch->count[NSS_CSUM_DIAG_SELECTED_SKIP_SHORT]++;
+		batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_SHORT;
 		return;
 	}
 
@@ -342,14 +354,14 @@ static inline void nss_csum_diag_check(struct nss_csum_diag_batch *batch,
 		}
 		sw_good = (sum == 0);
 		if (flag_set == sw_good) {
-			batch->count[v4 ? NSS_CSUM_DIAG_V4_MATCH :
-					    NSS_CSUM_DIAG_V6_MATCH]++;
+			batch->outcome = v4 ? NSS_CSUM_DIAG_V4_MATCH :
+					      NSS_CSUM_DIAG_V6_MATCH;
 		} else if (flag_set) {
-			batch->count[v4 ? NSS_CSUM_DIAG_V4_SET_SW_BAD :
-					    NSS_CSUM_DIAG_V6_SET_SW_BAD]++;
+			batch->outcome = v4 ? NSS_CSUM_DIAG_V4_SET_SW_BAD :
+					      NSS_CSUM_DIAG_V6_SET_SW_BAD;
 		} else {
-			batch->count[v4 ? NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD :
-					    NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD]++;
+			batch->outcome = v4 ? NSS_CSUM_DIAG_V4_CLEAR_SW_GOOD :
+					      NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD;
 		}
 	}
 }
