@@ -202,6 +202,14 @@ require_marker "MX4DBG evt=USB_QMP_POWER result=ok pcs=0x%08x" "$VMLINUX"
 require_marker_file xhci-hcd.ko "MX4DBG evt=USB_XHCI_BOOT_PORTSC bus=%u port=%u %s 0x%08x"
 
 # Optional 2 KiB skb-head cache: compile-time opt-in, runtime default off.
+SKB_CACHE_TRIAL="${MX4200V1_SKB_CACHE_TRIAL:-0}"
+case "$SKB_CACHE_TRIAL" in
+	0|1) ;;
+	*) fail "MX4200V1_SKB_CACHE_TRIAL must be 0 or 1" ;;
+esac
+if [[ "$SKB_CACHE_TRIAL" == 1 && "${MX4200V1_SKB_CACHE:-0}" != 1 ]]; then
+	fail "MX4200V1_SKB_CACHE_TRIAL=1 requires MX4200V1_SKB_CACHE=1"
+fi
 NSS_KO=$(find "$tmp/rootfs/lib/modules" -name nss-wifi-drv.ko -print -quit)
 [[ -n "$NSS_KO" ]] || fail "nss-wifi-drv.ko missing for skb cache check"
 if [[ "${MX4200V1_SKB_CACHE:-0}" == "1" ]]; then
@@ -219,8 +227,28 @@ else
 	fi
 fi
 
-cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.init" ||
-	fail "rootfs nss-wifi.init does not match packaged source"
+if [[ "$SKB_CACHE_TRIAL" == 1 ]]; then
+	[[ -f "$ROOT/files/etc/init.d/nss-wifi" ]] ||
+		fail "trial overlay init missing in files/"
+	[[ -f "$tmp/rootfs/usr/share/nss-wifi/cache-trial" ]] ||
+		fail "trial image marker missing in rootfs"
+	grep -q 'Image-local NSS 2K skb cache trial marker' "$tmp/rootfs/usr/share/nss-wifi/cache-trial" ||
+		fail "trial image marker content unexpected"
+	cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/files/etc/init.d/nss-wifi" ||
+		fail "rootfs nss-wifi.init does not match generated trial overlay"
+	! cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.init" ||
+		fail "trial image shipped baseline nss-wifi.init"
+	grep -q 'cache_trial' "$tmp/rootfs/etc/init.d/nss-wifi" ||
+		fail "trial image init lacks cache_trial hook"
+	echo "image-local skb cache trial overlay/marker OK"
+else
+	[[ ! -e "$tmp/rootfs/usr/share/nss-wifi/cache-trial" ]] ||
+		fail "default build must not contain trial marker"
+	cmp -s "$tmp/rootfs/etc/init.d/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.init" ||
+		fail "rootfs nss-wifi.init does not match packaged source"
+fi
+cmp -s "$tmp/rootfs/etc/config/nss-wifi" "$ROOT/package/kernel/nss-wifi-drv/files/nss-wifi.config" ||
+	fail "rootfs /etc/config/nss-wifi differs from packaged default (must not persist trial opt-in)"
 cmp -s "$tmp/rootfs/lib/upgrade/platform.sh" "$ROOT/target/linux/qualcommax/ipq807x/base-files/lib/upgrade/platform.sh" ||
 	fail "rootfs platform.sh does not match packaged source"
 [[ ! -e "$ROOT/custom-rootfs/etc/rc.local" ]] ||
