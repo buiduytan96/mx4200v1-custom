@@ -208,13 +208,22 @@ static inline bool nss_csum_diag_ipv6_ext(u8 nexthdr)
 	}
 }
 
-/* Passive pre-GRO hook. Unselected packets only advance the raw position.
- * The selected packet is validated fail-closed and, if eligible, gets the
- * same software TCP checksum comparison as schema v1; never mutates skb,
- * its data, ip_summed or checksum state.
+/* Host-only compatibility for standalone kernel-stub tests; kernel builds
+ * get noinline from compiler_attributes.h.
  */
-static inline void nss_csum_diag_check(struct nss_csum_diag_batch *batch,
-				       const struct sk_buff *skb, u16 flags)
+#ifndef __KERNEL__
+#ifndef noinline
+#define noinline __attribute__((__noinline__))
+#define NSS_CSUM_DIAG_UNDEF_NOINLINE
+#endif
+#endif
+
+/* Rare selected-packet validation and checksum comparison. The per-packet
+ * raw position advance and sample comparison stay inline in
+ * nss_csum_diag_check(); this helper runs once per selected poll.
+ */
+static noinline void nss_csum_diag_check_selected(struct nss_csum_diag_batch *batch,
+						  const struct sk_buff *skb, u16 flags)
 {
 	const struct iphdr *iph;
 	const struct ipv6hdr *ip6;
@@ -223,15 +232,6 @@ static inline void nss_csum_diag_check(struct nss_csum_diag_batch *batch,
 	bool v4;
 	u32 tot;
 
-	if (!batch || !skb)
-		return;
-	{
-		u32 pos = batch->raw_seen++;
-
-		if (pos != batch->sample_at ||
-		    pos >= NSS_CSUM_DIAG_NEVER_SAMPLE)
-			return;
-	}
 	if (skb_is_nonlinear(skb)) {
 		batch->outcome = NSS_CSUM_DIAG_SELECTED_SKIP_NONLINEAR;
 		return;
@@ -364,6 +364,30 @@ static inline void nss_csum_diag_check(struct nss_csum_diag_batch *batch,
 					      NSS_CSUM_DIAG_V6_CLEAR_SW_GOOD;
 		}
 	}
+}
+
+#ifdef NSS_CSUM_DIAG_UNDEF_NOINLINE
+#undef noinline
+#undef NSS_CSUM_DIAG_UNDEF_NOINLINE
+#endif
+
+/* Passive pre-GRO hook. Unselected packets only advance the raw position.
+ * The selected packet is validated fail-closed out of line and, if eligible,
+ * gets the same software TCP checksum comparison as schema v1; never mutates
+ * skb, its data, ip_summed or checksum state.
+ */
+static inline void nss_csum_diag_check(struct nss_csum_diag_batch *batch,
+				       const struct sk_buff *skb, u16 flags)
+{
+	u32 pos;
+
+	if (!batch || !skb)
+		return;
+	pos = batch->raw_seen++;
+	if (pos != batch->sample_at ||
+	    pos >= NSS_CSUM_DIAG_NEVER_SAMPLE)
+		return;
+	nss_csum_diag_check_selected(batch, skb, flags);
 }
 
 static inline void nss_csum_diag_emit(const struct nss_csum_diag *diag,
