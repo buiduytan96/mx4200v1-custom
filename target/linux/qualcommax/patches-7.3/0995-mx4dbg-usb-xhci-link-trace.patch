@@ -1,0 +1,128 @@
+From: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
+Subject: [PATCH] usb: mx4dbg: trace xHCI port link-state changes passively
+
+Log PLS and raw PORTSC on state changes from the existing xHCI
+PORTSC reads for MX4200v1. Raw PORTSC retains CCS, PED, speed, and
+change bits. Reuse the reads in xhci_hub_status_data(), GetPortStatus,
+and handle_port_status(), with no extra MMIO, writes, delays, polling,
+resets, or PHY changes.
+
+Keep per-port last state and a 32-entry bounded change counter so the
+trace distinguishes a port that stays in RxDetect from one that enters
+Polling, Recovery, Inactive, Compliance, or U0 during boot. The target
+guard is set once in xhci_gen_setup() from the MX4200v1 compatible.
+
+Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
+---
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -22,6 +22,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/usb/xhci-sideband.h>
+ #include <linux/bitfield.h>
++#include <linux/of.h>
+ 
+ #include "xhci.h"
+ #include "xhci-trace.h"
+@@ -5458,6 +5459,9 @@
+ 		return 0;
+ 	}
+ 
++	xhci->mx4dbg_link_trace =
++		of_machine_is_compatible("linksys,mx4200v1");
++
+ 	mutex_init(&xhci->mutex);
+ 	xhci->main_hcd = hcd;
+ 	xhci->cap_regs = hcd->regs;
+--- a/drivers/usb/host/xhci.h
++++ b/drivers/usb/host/xhci.h
+@@ -1481,8 +1481,10 @@
+ 	unsigned int		connected:1;
+ 	unsigned int		lpm_incapable:1;
+ 	unsigned int		mx4dbg_portsc_stage:2;
++	unsigned int		mx4dbg_link_changes:6;
+ 	unsigned long		resume_timestamp;
+ 	bool			rexit_active;
++	u32			mx4dbg_link_state;
+ 	/* Slot ID is the index of the device directly connected to the port */
+ 	int			slot_id;
+ 	struct completion	rexit_done;
+@@ -1673,6 +1675,9 @@
+ 	struct dentry		*debugfs_root;
+ 	struct dentry		*debugfs_slots;
+ 	struct list_head	regset_list;
++
++	/* MX4DBG target-only passive link state trace */
++	bool			mx4dbg_link_trace;
+ 
+ 	void			*dbc;
+ 	/* platform-specific data -- must come last */
+@@ -1974,6 +1979,8 @@
+ /* xHCI roothub code */
+ void xhci_set_link_state(struct xhci_hcd *xhci, struct xhci_port *port,
+ 				u32 link_state);
++void xhci_mx4dbg_link_trace(struct xhci_hcd *xhci, struct xhci_port *port,
++			    u32 portsc, const char *src);
+ void xhci_test_and_clear_bit(struct xhci_hcd *xhci, struct xhci_port *port,
+ 				u32 port_bit);
+ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue, u16 wIndex,
+--- a/drivers/usb/host/xhci-hub.c
++++ b/drivers/usb/host/xhci-hub.c
+@@ -1142,6 +1142,31 @@
+ 		hcd->self.busnum, portnum + 1, stage, portsc);
+ }
+ 
++#define MX4DBG_LINK_KEY_MASK \
++	(PORT_PLS_MASK | PORT_CONNECT | PORT_PE | DEV_SPEED_MASK)
++#define MX4DBG_LINK_TRACE_MAX 32
++
++void xhci_mx4dbg_link_trace(struct xhci_hcd *xhci, struct xhci_port *port,
++			    u32 portsc, const char *src)
++{
++	u32 key;
++
++	if (!xhci || !xhci->mx4dbg_link_trace || !port || !port->rhub ||
++	    !port->rhub->hcd || !src || portsc == U32_MAX)
++		return;
++	if (port->mx4dbg_link_changes >= MX4DBG_LINK_TRACE_MAX)
++		return;
++	key = portsc & MX4DBG_LINK_KEY_MASK;
++	if (port->mx4dbg_link_changes && port->mx4dbg_link_state == key)
++		return;
++	port->mx4dbg_link_state = key;
++	port->mx4dbg_link_changes++;
++	pr_info("MX4DBG evt=USB_XHCI_LINK_TRACE src=%s bus=%u port=%u pls=%u portsc=0x%08x\n",
++		src, port->rhub->hcd->self.busnum,
++		(u32)(port->hcd_portnum + 1),
++		(portsc & PORT_PLS_MASK) >> 5, portsc);
++}
++
+ /*
+  * Converts a raw xHCI port status into the format that external USB 2.0 or USB
+  * 3.0 hubs use.
+@@ -1274,6 +1299,7 @@
+ 		}
+ 		trace_xhci_get_port_status(port, portsc);
+ 		xhci_mx4dbg_portsc(hcd, port, portnum, portsc);
++		xhci_mx4dbg_link_trace(xhci, port, portsc, "get");
+ 		status = xhci_get_port_status(hcd, bus_state, portnum, portsc, &flags);
+ 		if (status == 0xffffffff)
+ 			goto error;
+@@ -1690,6 +1716,7 @@
+ 			break;
+ 		}
+ 		trace_xhci_hub_status_data(ports[i], temp);
++		xhci_mx4dbg_link_trace(xhci, ports[i], temp, "poll");
+ 
+ 		if ((temp & mask) != 0 ||
+ 			(bus_state->port_c_suspend & 1 << i) ||
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -2102,6 +2102,7 @@
+ 		 hcd->self.busnum, hcd_portnum + 1, port_id, portsc);
+ 
+ 	trace_xhci_handle_port_status(port, portsc);
++	xhci_mx4dbg_link_trace(xhci, port, portsc, "event");
+ 
+ 	if (hcd->state == HC_STATE_SUSPENDED) {
+ 		xhci_dbg(xhci, "resume root hub\n");
