@@ -11,6 +11,7 @@
 #define __NSS_DRV_H
 
 #include <asm/barrier.h>
+#include <linux/cache.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
@@ -297,10 +298,11 @@ struct nss_h2n_ring {
 	u32 hlos_index;
 };
 
+/* Each NAPI queue writes its own host index; avoid sharing a line. */
 struct nss_n2h_ring {
 	struct n2h_descriptor *desc;
 	u32 hlos_index;
-};
+} ____cacheline_aligned_in_smp;
 
 /* One message in flight at a time, in a block the host owns outright.
  *
