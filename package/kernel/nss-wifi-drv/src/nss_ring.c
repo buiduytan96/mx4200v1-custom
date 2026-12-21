@@ -821,14 +821,15 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	while (done < count) {
 		struct n2h_descriptor *desc = &ring->desc[hlos_index];
 		struct sk_buff *skb = (struct sk_buff *)(uintptr_t)desc->opaque;
+		u32 interface_num = desc->interface_num;
 
 		/* The message buffer comes back on this ring like everything
 		 * else, and is the host's own: it is answered rather than
 		 * freed, and it was never one of the donated buffers.
 		 */
 		core->rx_type[desc->buffer_type & 7]++;
-		if (desc->interface_num < NSS_INTERFACE_MAX)
-			core->rx_iface[desc->interface_num]++;
+		if (interface_num < NSS_INTERFACE_MAX)
+			core->rx_iface[interface_num]++;
 
 		/* A returned descriptor is only safe to act on when the cookie
 		 * names an skb this driver lent AND that skb still records the
@@ -868,7 +869,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 					dev_warn_ratelimited(core->dev,
 							     "tx buffer returned twice: q %d type %u if %u\n",
 							     qid, desc->buffer_type,
-							     desc->interface_num);
+							     interface_num);
 					goto next;
 				}
 				atomic64_inc(&core->tx_done);
