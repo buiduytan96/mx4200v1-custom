@@ -1,0 +1,432 @@
+From: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
+Subject: [PATCH] phy: qcom-qmp-usb: add MX4DBG read-only PCS sampling for IPQ8074
+
+Add MX4200v1/IPQ8074-only read-only PCS sampling of SW_RESET,
+POWER_DOWN_CONTROL, START_CONTROL, PCS_STATUS, and the four documented
+PCS REVISION_ID0..3 words. Raw revision words are kept for anomalous A6
+detection and packed in OEM Chiron order ((ID3&0xff)<<24 | (ID2&0xff)<<16
+| (ID1&0xff)<<8 | (ID0&0xff)); the OEM reference values are reported as
+diagnostic only and never alter validity or behavior. The boot-time
+sample reuses the exact value returned by the existing successful
+PCS_STATUS poll (same call, no new read or delay). A read-only device
+attribute provides a post-enumeration sample after USB enumeration,
+holding already-active runtime PM on both the DWC3 glue/controller and
+QMP devices without waking or resuming them.
+
+All accesses are readl() reads inside the validated QMP PCS window. No
+register writes, resets, clocks, sleeps, delays, timeouts, retries, or
+error paths are changed. A6/all-ones/repeated-byte reads are reported as
+invalid and never as readiness.
+
+Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
+---
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
+@@ -11,13 +11,16 @@
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/of_platform.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
++#include <linux/sysfs.h>
+ 
+ #include "phy-qcom-qmp-common.h"
+ 
+@@ -1448,6 +1451,11 @@
+ 
+ 	bool phy_initialized;
+ 
++	/* MX4DBG read-only IPQ8074 PCS sample state (MX4200v1 USB0 only) */
++	bool mx4dbg_pcs_init_sampled;
++	u32 mx4dbg_pcs_init_status;
++	struct mutex mx4dbg_pcs_lock;
++
+ 	struct phy *phy;
+ 
+ 	struct clk_fixed_rate pipe_clk_fixed;
+@@ -1879,6 +1887,331 @@
+ 	.regs			= qmp_v7_usb3phy_regs_layout,
+ };
+ 
++
++#define MX4DBG_PCS_SAMPLE_LINE_LEN	384
++
++static bool mx4dbg_pcs_bad_read(u32 val)
++{
++	u8 byte = val & 0xff;
++
++	if (val == 0xa6a6a6a6 || val == 0xffffffff)
++		return true;
++	if (val && val == (u32)byte * 0x01010101)
++		return true;
++	return false;
++}
++
++static const char *mx4dbg_pcs_status_state(u32 status)
++{
++	if (mx4dbg_pcs_bad_read(status))
++		return "invalid";
++	if (status & PHYSTATUS)
++		return "busy";
++	return "unverified";
++}
++
++static bool mx4dbg_pcs_is_target(struct device *dev,
++				 const struct qmp_usb *qmp)
++{
++	struct resource res;
++
++	if (!dev || !dev->of_node || !qmp || qmp->dev != dev)
++		return false;
++	if (qmp->cfg != &ipq8074_usb3phy_cfg)
++		return false;
++	if (!of_machine_is_compatible("linksys,mx4200v1"))
++		return false;
++	if (!of_device_is_compatible(dev->of_node,
++				     "qcom,ipq8074-qmp-usb3-phy"))
++		return false;
++	if (of_address_to_resource(dev->of_node, 0, &res))
++		return false;
++	if (res.start != 0x78000 || resource_size(&res) < 0x1000)
++		return false;
++	return true;
++}
++
++static bool mx4dbg_pcs_offset_ok(u32 pcs_off, u32 reg_off)
++{
++	if (pcs_off > 0x1000 || reg_off > 0x1000 - pcs_off)
++		return false;
++	return 0x1000 - pcs_off - reg_off >= sizeof(u32);
++}
++
++static bool mx4dbg_pcs_bounds_ok(const struct qmp_usb *qmp)
++{
++	u32 pcs_off;
++
++	if (!qmp || !qmp->cfg || !qmp->cfg->offsets || !qmp->cfg->regs ||
++	    !qmp->pcs)
++		return false;
++	pcs_off = qmp->cfg->offsets->pcs;
++	if (!pcs_off)
++		return false;
++	if (!mx4dbg_pcs_offset_ok(pcs_off, qmp->cfg->regs[QPHY_SW_RESET]))
++		return false;
++	if (!mx4dbg_pcs_offset_ok(pcs_off,
++				  qmp->cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL]))
++		return false;
++	if (!mx4dbg_pcs_offset_ok(pcs_off, qmp->cfg->regs[QPHY_START_CTRL]))
++		return false;
++	if (!mx4dbg_pcs_offset_ok(pcs_off, qmp->cfg->regs[QPHY_PCS_STATUS]))
++		return false;
++	if (!mx4dbg_pcs_offset_ok(pcs_off, QPHY_V3_PCS_REVISION_ID3))
++		return false;
++	return true;
++}
++
++struct mx4dbg_pcs_sample {
++	u32 status;
++	u32 sw_reset;
++	u32 power_down;
++	u32 start;
++	u32 rev[4];
++};
++
++static void mx4dbg_pcs_read_sample(struct qmp_usb *qmp, u32 poll_status,
++				   bool have_poll,
++				   struct mx4dbg_pcs_sample *s)
++{
++	void __iomem *pcs = qmp->pcs;
++	const struct qmp_phy_cfg *cfg = qmp->cfg;
++
++	if (have_poll)
++		s->status = poll_status;
++	else
++		s->status = readl(pcs + cfg->regs[QPHY_PCS_STATUS]);
++	s->sw_reset = readl(pcs + cfg->regs[QPHY_SW_RESET]);
++	s->power_down = readl(pcs + cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL]);
++	s->start = readl(pcs + cfg->regs[QPHY_START_CTRL]);
++	s->rev[0] = readl(pcs + QPHY_V3_PCS_REVISION_ID0);
++	s->rev[1] = readl(pcs + QPHY_V3_PCS_REVISION_ID1);
++	s->rev[2] = readl(pcs + QPHY_V3_PCS_REVISION_ID2);
++	s->rev[3] = readl(pcs + QPHY_V3_PCS_REVISION_ID3);
++}
++
++static bool mx4dbg_pcs_ctrl_ok(const struct mx4dbg_pcs_sample *s)
++{
++	if (mx4dbg_pcs_bad_read(s->sw_reset) ||
++	    mx4dbg_pcs_bad_read(s->power_down) ||
++	    mx4dbg_pcs_bad_read(s->start))
++		return false;
++	if (s->sw_reset & SW_RESET)
++		return false;
++	if (!(s->power_down & SW_PWRDN))
++		return false;
++	if ((s->start & (SERDES_START | PCS_START)) !=
++	    (SERDES_START | PCS_START))
++		return false;
++	return true;
++}
++
++static bool mx4dbg_pcs_access_valid(const struct mx4dbg_pcs_sample *s)
++{
++	size_t i;
++
++	if (mx4dbg_pcs_bad_read(s->sw_reset) ||
++	    mx4dbg_pcs_bad_read(s->power_down) ||
++	    mx4dbg_pcs_bad_read(s->start))
++		return false;
++	for (i = 0; i < ARRAY_SIZE(s->rev); i++) {
++		if (mx4dbg_pcs_bad_read(s->rev[i]))
++			return false;
++	}
++	return true;
++}
++
++/* OEM Chiron pack order (ID3..ID0 low bytes); raw words retained above. */
++static u32 mx4dbg_pcs_pack_rev(const struct mx4dbg_pcs_sample *s)
++{
++	return ((s->rev[3] & 0xff) << 24) | ((s->rev[2] & 0xff) << 16) |
++	       ((s->rev[1] & 0xff) << 8) | (s->rev[0] & 0xff);
++}
++
++/* OEM reference values are diagnostic only; never gate access/readiness. */
++static bool mx4dbg_pcs_rev_known(u32 rev)
++{
++	return rev == 0x10000000 || rev == 0x10000001 ||
++	       rev == 0x20000000 || rev == 0x20000001;
++}
++
++static int mx4dbg_pcs_format(char *buf, size_t len, const char *evt,
++			     const struct mx4dbg_pcs_sample *s,
++			     bool init_sampled, u32 init_status)
++{
++	bool status_valid = !mx4dbg_pcs_bad_read(s->status);
++	bool access_valid = mx4dbg_pcs_access_valid(s);
++	bool ctrl_ok = mx4dbg_pcs_ctrl_ok(s);
++	bool init_valid = init_sampled && !mx4dbg_pcs_bad_read(init_status);
++	u32 packed_rev = mx4dbg_pcs_pack_rev(s);
++	bool rev_known = mx4dbg_pcs_rev_known(packed_rev);
++
++	return scnprintf(buf, len,
++		"MX4DBG evt=%s pcs_status=0x%08x status_valid=%u status_state=%s ctrl_ok=%u sw_reset=0x%08x power_down=0x%08x start=0x%08x rev=0x%08x,0x%08x,0x%08x,0x%08x rev_packed=0x%08x rev_ref_known=%u access_valid=%u init_sampled=%u init_status=0x%08x init_valid=%u",
++		evt, s->status, (u32)status_valid,
++		mx4dbg_pcs_status_state(s->status), (u32)ctrl_ok,
++		s->sw_reset, s->power_down, s->start,
++		s->rev[0], s->rev[1], s->rev[2], s->rev[3],
++		packed_rev, (u32)rev_known,
++		(u32)access_valid, (u32)init_sampled, init_status,
++		(u32)init_valid);
++}
++
++static bool mx4dbg_pcs_consumer_has_phy(struct device_node *usb_np,
++					struct device_node *phy_np)
++{
++	struct of_phandle_args args;
++	int count, i;
++
++	count = of_count_phandle_with_args(usb_np, "phys", "#phy-cells");
++	if (count <= 0)
++		return false;
++	for (i = 0; i < count; i++) {
++		if (of_parse_phandle_with_args(usb_np, "phys", "#phy-cells",
++					       i, &args))
++			continue;
++		if (args.np == phy_np) {
++			of_node_put(args.np);
++			return true;
++		}
++		of_node_put(args.np);
++	}
++	return false;
++}
++
++static struct platform_device *mx4dbg_pcs_find_dwc3(struct device *phy_dev)
++{
++	struct platform_device *pdev = NULL;
++	struct device_node *usb_np;
++
++	if (!phy_dev || !phy_dev->of_node)
++		return NULL;
++
++	for_each_compatible_node(usb_np, NULL, "qcom,snps-dwc3") {
++		if (!of_device_is_compatible(usb_np, "qcom,ipq8074-dwc3"))
++			continue;
++		if (!mx4dbg_pcs_consumer_has_phy(usb_np, phy_dev->of_node))
++			continue;
++		pdev = of_find_device_by_node(usb_np);
++		if (pdev)
++			break;
++	}
++	of_node_put(usb_np);
++
++	return pdev;
++}
++
++static void mx4dbg_pcs_log_init(struct qmp_usb *qmp, u32 poll_status)
++{
++	struct mx4dbg_pcs_sample sample;
++	char line[MX4DBG_PCS_SAMPLE_LINE_LEN];
++	int n;
++
++	if (!qmp || !mx4dbg_pcs_is_target(qmp->dev, qmp))
++		return;
++	if (!mx4dbg_pcs_bounds_ok(qmp))
++		return;
++
++	mx4dbg_pcs_read_sample(qmp, poll_status, true, &sample);
++	qmp->mx4dbg_pcs_init_sampled = true;
++	qmp->mx4dbg_pcs_init_status = poll_status;
++	n = mx4dbg_pcs_format(line, sizeof(line), "USB_QMP_PCS_INIT",
++			      &sample, qmp->mx4dbg_pcs_init_sampled,
++			      qmp->mx4dbg_pcs_init_status);
++	if (n > 0 && (size_t)n < sizeof(line))
++		pr_info("%s\n", line);
++}
++
++static ssize_t mx4dbg_pcs_sample_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct platform_device *dwc3_pdev = NULL;
++	struct qmp_usb *qmp = dev_get_drvdata(dev);
++	struct mx4dbg_pcs_sample sample;
++	char line[MX4DBG_PCS_SAMPLE_LINE_LEN];
++	bool qmp_pm = false, dwc3_pm = false;
++	int ret, n;
++
++	(void)attr;
++
++	if (!mx4dbg_pcs_is_target(dev, qmp))
++		return -ENODEV;
++	if (!qmp->phy_initialized || !qmp->pcs ||
++	    qmp->mode != PHY_MODE_USB_HOST)
++		return -EAGAIN;
++	if (!mx4dbg_pcs_bounds_ok(qmp))
++		return -EINVAL;
++
++	dwc3_pdev = mx4dbg_pcs_find_dwc3(dev);
++	if (!dwc3_pdev)
++		return -ENODEV;
++
++	device_lock(&dwc3_pdev->dev);
++	if (!dwc3_pdev->dev.driver ||
++	    strcmp(dwc3_pdev->dev.driver->name, "dwc3-qcom")) {
++		ret = -ENODEV;
++		goto out_unlock_dwc3;
++	}
++
++	ret = pm_runtime_get_if_active(&dwc3_pdev->dev);
++	if (ret <= 0) {
++		if (!ret)
++			ret = -EAGAIN;
++		goto out_unlock_dwc3;
++	}
++	dwc3_pm = true;
++
++	ret = pm_runtime_get_if_active(dev);
++	if (ret <= 0) {
++		if (!ret)
++			ret = -EAGAIN;
++		goto out_put_dwc3;
++	}
++	qmp_pm = true;
++
++	mutex_lock(&qmp->mx4dbg_pcs_lock);
++	if (!qmp->phy_initialized || !qmp->pcs ||
++	    qmp->mode != PHY_MODE_USB_HOST) {
++		ret = -EAGAIN;
++		goto out_unlock_qmp;
++	}
++
++	mx4dbg_pcs_read_sample(qmp, 0, false, &sample);
++	n = mx4dbg_pcs_format(line, sizeof(line), "USB_QMP_PCS_POST",
++			      &sample, qmp->mx4dbg_pcs_init_sampled,
++			      qmp->mx4dbg_pcs_init_status);
++	if (n <= 0 || (size_t)n >= sizeof(line)) {
++		ret = -EOVERFLOW;
++		goto out_unlock_qmp;
++	}
++	ret = 0;
++
++out_unlock_qmp:
++	mutex_unlock(&qmp->mx4dbg_pcs_lock);
++	if (qmp_pm)
++		pm_runtime_put_noidle(dev);
++out_put_dwc3:
++	if (dwc3_pm)
++		pm_runtime_put_noidle(&dwc3_pdev->dev);
++out_unlock_dwc3:
++	device_unlock(&dwc3_pdev->dev);
++	platform_device_put(dwc3_pdev);
++
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "%s\n", line);
++}
++static DEVICE_ATTR_RO(mx4dbg_pcs_sample);
++
++static struct attribute *mx4dbg_pcs_attrs[] = {
++	&dev_attr_mx4dbg_pcs_sample.attr,
++	NULL,
++};
++
++static const struct attribute_group mx4dbg_pcs_group = {
++	.attrs = mx4dbg_pcs_attrs,
++};
++
+ static int qmp_usb_serdes_init(struct qmp_usb *qmp)
+ {
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+@@ -1992,6 +2325,7 @@
+ 		goto err_disable_pipe_clk;
+ 	}
+ 	pr_info_once("MX4DBG evt=USB_QMP_POWER result=ok pcs=0x%08x\n", val);
++	mx4dbg_pcs_log_init(qmp, val);
+ 
+ 	return 0;
+ 
+@@ -2026,6 +2360,8 @@
+ {
+ 	struct qmp_usb *qmp = phy_get_drvdata(phy);
+ 	int ret;
++
++	guard(mutex)(&qmp->mx4dbg_pcs_lock);
+ 
+ 	ret = qmp_usb_init(phy);
+ 	if (ret)
+@@ -2044,6 +2380,8 @@
+ {
+ 	struct qmp_usb *qmp = phy_get_drvdata(phy);
+ 	int ret;
++
++	guard(mutex)(&qmp->mx4dbg_pcs_lock);
+ 
+ 	qmp->phy_initialized = false;
+ 
+@@ -2409,6 +2747,8 @@
+ 	if (!qmp)
+ 		return -ENOMEM;
+ 
++	mutex_init(&qmp->mx4dbg_pcs_lock);
++
+ 	qmp->dev = dev;
+ 	dev_set_drvdata(dev, qmp);
+ 
+@@ -2470,6 +2810,11 @@
+ 	of_node_put(np);
+ 
+ 	pm_runtime_put(dev);
++	if (mx4dbg_pcs_is_target(dev, qmp)) {
++		ret = devm_device_add_group(dev, &mx4dbg_pcs_group);
++		if (ret)
++			dev_warn(dev, "MX4DBG pcs sample attr failed: %d\n", ret);
++	}
+ 	pr_info("MX4DBG evt=USB_PHY_QMP result=ok\n");
+ 
+ 	return 0;
