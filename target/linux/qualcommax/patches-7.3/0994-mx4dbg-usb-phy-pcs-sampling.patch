@@ -1,22 +1,31 @@
 From: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
-Subject: [PATCH] phy: qcom-qmp-usb: add MX4DBG read-only PCS sampling for IPQ8074
+Subject: [PATCH] phy: qcom-qmp-usb: fix MX4DBG PCS sampling mode and low-bit checks
 
 Add MX4200v1/IPQ8074-only read-only PCS sampling of SW_RESET,
 POWER_DOWN_CONTROL, START_CONTROL, PCS_STATUS, and the four documented
-PCS REVISION_ID0..3 words. Raw revision words are kept for anomalous A6
-detection and packed in OEM Chiron order ((ID3&0xff)<<24 | (ID2&0xff)<<16
-| (ID1&0xff)<<8 | (ID0&0xff)); the OEM reference values are reported as
-diagnostic only and never alter validity or behavior. The boot-time
-sample reuses the exact value returned by the existing successful
-PCS_STATUS poll (same call, no new read or delay). A read-only device
-attribute provides a post-enumeration sample after USB enumeration,
-holding already-active runtime PM on both the DWC3 glue/controller and
-QMP devices without waking or resuming them.
+PCS REVISION_ID0..3 words. Raw control and revision words are preserved.
 
-All accesses are readl() reads inside the validated QMP PCS window. No
-register writes, resets, clocks, sleeps, delays, timeouts, retries, or
-error paths are changed. A6/all-ones/repeated-byte reads are reported as
-invalid and never as readiness.
+Accept both PHY_MODE_USB_HOST and PHY_MODE_USB_HOST_SS only after the
+target board/PHY guard, because xHCI shared-HCD roothub setup selects
+PHY_MODE_USB_HOST_SS on this host-only path. Synchronize qmp->mode
+writes and guarded reads with the existing qmp mutex. Keep dual
+non-waking active runtime-PM references on DWC3 and QMP, device
+lifetime/lock handling, and zero-MMIO negative paths.
+
+Correct the false-invalid repeated-byte heuristic: controls are checked
+only with documented low-bit masks (SW_RESET bit0 clear, SW_PWRDN bit0
+set, START bits[1:0]=3); revision words use OEM Chiron low-byte packing
+((ID3&0xff)<<24 | (ID2&0xff)<<16 | (ID1&0xff)<<8 | (ID0&0xff)) with OEM
+known values reported as diagnostic only. A6/uniform-junk status remains
+separately flagged suspicious and never implies readiness or valid
+access; raw words remain logged.
+
+The boot-time sample reuses the exact existing successful poll value
+(no new read or delay). The post-enumeration read-only attribute holds
+already-active runtime PM on both the DWC3 glue/controller and QMP
+devices without waking or resuming them. All accesses are readl() reads
+inside the validated QMP PCS window. No register writes, resets, clocks,
+sleeps, delays, timeouts, retries, or error paths are changed.
 
 Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
 ---
@@ -51,31 +60,42 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
  	struct phy *phy;
  
  	struct clk_fixed_rate pipe_clk_fixed;
-@@ -1879,6 +1887,331 @@
+@@ -1879,6 +1887,347 @@
  	.regs			= qmp_v7_usb3phy_regs_layout,
  };
  
 +
 +#define MX4DBG_PCS_SAMPLE_LINE_LEN	384
 +
-+static bool mx4dbg_pcs_bad_read(u32 val)
++static bool mx4dbg_pcs_repeated_byte(u32 val)
 +{
 +	u8 byte = val & 0xff;
 +
-+	if (val == 0xa6a6a6a6 || val == 0xffffffff)
-+		return true;
-+	if (val && val == (u32)byte * 0x01010101)
-+		return true;
-+	return false;
++	return val && val == (u32)byte * 0x01010101;
++}
++
++static bool mx4dbg_pcs_known_junk(u32 val)
++{
++	return val == 0xa6a6a6a6 || val == 0xffffffff;
++}
++
++static bool mx4dbg_pcs_status_suspicious(u32 status)
++{
++	return mx4dbg_pcs_repeated_byte(status);
 +}
 +
 +static const char *mx4dbg_pcs_status_state(u32 status)
 +{
-+	if (mx4dbg_pcs_bad_read(status))
-+		return "invalid";
++	if (mx4dbg_pcs_status_suspicious(status))
++		return "suspicious";
 +	if (status & PHYSTATUS)
 +		return "busy";
 +	return "unverified";
++}
++
++static bool mx4dbg_pcs_mode_allowed(enum phy_mode mode)
++{
++	return mode == PHY_MODE_USB_HOST || mode == PHY_MODE_USB_HOST_SS;
 +}
 +
 +static bool mx4dbg_pcs_is_target(struct device *dev,
@@ -160,9 +180,9 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
 +
 +static bool mx4dbg_pcs_ctrl_ok(const struct mx4dbg_pcs_sample *s)
 +{
-+	if (mx4dbg_pcs_bad_read(s->sw_reset) ||
-+	    mx4dbg_pcs_bad_read(s->power_down) ||
-+	    mx4dbg_pcs_bad_read(s->start))
++	if (mx4dbg_pcs_known_junk(s->sw_reset) ||
++	    mx4dbg_pcs_known_junk(s->power_down) ||
++	    mx4dbg_pcs_known_junk(s->start))
 +		return false;
 +	if (s->sw_reset & SW_RESET)
 +		return false;
@@ -178,12 +198,10 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
 +{
 +	size_t i;
 +
-+	if (mx4dbg_pcs_bad_read(s->sw_reset) ||
-+	    mx4dbg_pcs_bad_read(s->power_down) ||
-+	    mx4dbg_pcs_bad_read(s->start))
++	if (!mx4dbg_pcs_ctrl_ok(s))
 +		return false;
 +	for (i = 0; i < ARRAY_SIZE(s->rev); i++) {
-+		if (mx4dbg_pcs_bad_read(s->rev[i]))
++		if (mx4dbg_pcs_known_junk(s->rev[i]))
 +			return false;
 +	}
 +	return true;
@@ -207,22 +225,25 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
 +			     const struct mx4dbg_pcs_sample *s,
 +			     bool init_sampled, u32 init_status)
 +{
-+	bool status_valid = !mx4dbg_pcs_bad_read(s->status);
++	bool status_suspicious = mx4dbg_pcs_status_suspicious(s->status);
++	bool status_valid = !status_suspicious;
 +	bool access_valid = mx4dbg_pcs_access_valid(s);
 +	bool ctrl_ok = mx4dbg_pcs_ctrl_ok(s);
-+	bool init_valid = init_sampled && !mx4dbg_pcs_bad_read(init_status);
++	bool init_suspicious = init_sampled &&
++		mx4dbg_pcs_status_suspicious(init_status);
++	bool init_valid = init_sampled && !init_suspicious;
 +	u32 packed_rev = mx4dbg_pcs_pack_rev(s);
 +	bool rev_known = mx4dbg_pcs_rev_known(packed_rev);
 +
 +	return scnprintf(buf, len,
-+		"MX4DBG evt=%s pcs_status=0x%08x status_valid=%u status_state=%s ctrl_ok=%u sw_reset=0x%08x power_down=0x%08x start=0x%08x rev=0x%08x,0x%08x,0x%08x,0x%08x rev_packed=0x%08x rev_ref_known=%u access_valid=%u init_sampled=%u init_status=0x%08x init_valid=%u",
-+		evt, s->status, (u32)status_valid,
++		"MX4DBG evt=%s pcs_status=0x%08x status_valid=%u status_suspicious=%u status_state=%s ctrl_ok=%u sw_reset=0x%08x power_down=0x%08x start=0x%08x rev=0x%08x,0x%08x,0x%08x,0x%08x rev_packed=0x%08x rev_ref_known=%u access_valid=%u init_sampled=%u init_status=0x%08x init_valid=%u init_suspicious=%u",
++		evt, s->status, (u32)status_valid, (u32)status_suspicious,
 +		mx4dbg_pcs_status_state(s->status), (u32)ctrl_ok,
 +		s->sw_reset, s->power_down, s->start,
 +		s->rev[0], s->rev[1], s->rev[2], s->rev[3],
 +		packed_rev, (u32)rev_known,
 +		(u32)access_valid, (u32)init_sampled, init_status,
-+		(u32)init_valid);
++		(u32)init_valid, (u32)init_suspicious);
 +}
 +
 +static bool mx4dbg_pcs_consumer_has_phy(struct device_node *usb_np,
@@ -304,9 +325,13 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
 +
 +	if (!mx4dbg_pcs_is_target(dev, qmp))
 +		return -ENODEV;
++	mutex_lock(&qmp->mx4dbg_pcs_lock);
 +	if (!qmp->phy_initialized || !qmp->pcs ||
-+	    qmp->mode != PHY_MODE_USB_HOST)
++	    !mx4dbg_pcs_mode_allowed(qmp->mode)) {
++		mutex_unlock(&qmp->mx4dbg_pcs_lock);
 +		return -EAGAIN;
++	}
++	mutex_unlock(&qmp->mx4dbg_pcs_lock);
 +	if (!mx4dbg_pcs_bounds_ok(qmp))
 +		return -EINVAL;
 +
@@ -339,7 +364,7 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
 +
 +	mutex_lock(&qmp->mx4dbg_pcs_lock);
 +	if (!qmp->phy_initialized || !qmp->pcs ||
-+	    qmp->mode != PHY_MODE_USB_HOST) {
++	    !mx4dbg_pcs_mode_allowed(qmp->mode)) {
 +		ret = -EAGAIN;
 +		goto out_unlock_qmp;
 +	}
@@ -383,7 +408,7 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
  static int qmp_usb_serdes_init(struct qmp_usb *qmp)
  {
  	const struct qmp_phy_cfg *cfg = qmp->cfg;
-@@ -1992,6 +2325,7 @@
+@@ -1992,6 +2341,7 @@
  		goto err_disable_pipe_clk;
  	}
  	pr_info_once("MX4DBG evt=USB_QMP_POWER result=ok pcs=0x%08x\n", val);
@@ -391,7 +416,7 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
  
  	return 0;
  
-@@ -2026,6 +2360,8 @@
+@@ -2026,6 +2376,8 @@
  {
  	struct qmp_usb *qmp = phy_get_drvdata(phy);
  	int ret;
@@ -400,16 +425,25 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
  
  	ret = qmp_usb_init(phy);
  	if (ret)
-@@ -2044,6 +2380,8 @@
- {
+@@ -2045,6 +2397,8 @@
  	struct qmp_usb *qmp = phy_get_drvdata(phy);
  	int ret;
+ 
++	guard(mutex)(&qmp->mx4dbg_pcs_lock);
++
+ 	qmp->phy_initialized = false;
+ 
+ 	ret = qmp_usb_power_off(phy);
+@@ -2056,6 +2410,8 @@
+ static int qmp_usb_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+ {
+ 	struct qmp_usb *qmp = phy_get_drvdata(phy);
 +
 +	guard(mutex)(&qmp->mx4dbg_pcs_lock);
  
- 	qmp->phy_initialized = false;
+ 	qmp->mode = mode;
  
-@@ -2409,6 +2747,8 @@
+@@ -2409,6 +2765,8 @@
  	if (!qmp)
  		return -ENOMEM;
  
@@ -418,7 +452,7 @@ Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
  	qmp->dev = dev;
  	dev_set_drvdata(dev, qmp);
  
-@@ -2470,6 +2810,11 @@
+@@ -2470,6 +2828,11 @@
  	of_node_put(np);
  
  	pm_runtime_put(dev);
