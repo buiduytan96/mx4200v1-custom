@@ -162,7 +162,10 @@ static struct sk_buff test_skb[4][NSS_RING_ENTRIES];
 static struct net_device test_netdev[NSS_INTERFACE_MAX];
 
 static int gro_calls, snoop_calls, unmap_calls, free_calls, refill_calls;
+static int mesh_calls, redir_calls, ext_take_calls, notify_calls;
 static int wifili_take;
+static int mesh_take, redir_take;
+static u8 mesh_last_type;
 static int napi_complete_calls, enable_irq_calls;
 static struct nss_core *watched_core;
 static struct nss_csum_obs_snapshot snap_at_complete;
@@ -259,7 +262,8 @@ static bool nss_redir_recv(struct nss_core *core,
 	(void)core;
 	(void)desc;
 	(void)skb;
-	return false;
+	redir_calls++;
+	return redir_take;
 }
 static bool nss_mesh_recv(struct nss_core *core, struct napi_struct *napi,
 			  const struct n2h_descriptor *desc,
@@ -267,9 +271,10 @@ static bool nss_mesh_recv(struct nss_core *core, struct napi_struct *napi,
 {
 	(void)core;
 	(void)napi;
-	(void)desc;
 	(void)skb;
-	return false;
+	mesh_calls++;
+	mesh_last_type = desc->buffer_type;
+	return mesh_take;
 }
 static int nss_tx_dir(const struct sk_buff *skb)
 {
@@ -291,6 +296,7 @@ static void nss_ext_take(struct nss_core *core,
 	(void)core;
 	(void)desc;
 	(void)skb;
+	ext_take_calls++;
 }
 static void nss_notify_recv(struct nss_core *core,
 			    const struct n2h_descriptor *desc,
@@ -299,6 +305,7 @@ static void nss_notify_recv(struct nss_core *core,
 	(void)core;
 	(void)desc;
 	(void)skb;
+	notify_calls++;
 }
 static void dev_kfree_skb_any(struct sk_buff *skb)
 {
@@ -326,7 +333,10 @@ static inline void enable_irq(int irq)
 static void reset_stubs(void)
 {
 	gro_calls = snoop_calls = unmap_calls = free_calls = refill_calls = 0;
+	mesh_calls = redir_calls = ext_take_calls = notify_calls = 0;
 	wifili_take = 0;
+	mesh_take = redir_take = 0;
+	mesh_last_type = 0;
 	napi_complete_calls = enable_irq_calls = 0;
 	watched_core = NULL;
 	memset(&snap_at_complete, 0, sizeof(snap_at_complete));
@@ -686,12 +696,70 @@ static void case_poll_budget_and_wifili(void)
 	expect_int("empty-queue", "not counted", snap.total, 0);
 }
 
+static void case_poll_mesh_gate(void)
+{
+	struct nss_core core;
+	struct nss_csum_obs_snapshot snap;
+	int rc;
+
+	/* A regular PACKET must not enter the mesh hook; it still reaches
+	 * GRO through nss_data_recv() and keeps its observer count.
+	 */
+	init_core(&core);
+	put_desc(&core, 1, 0, 0x0003, NSS_N2H_BUFFER_PACKET);
+	publish_count(&core, 1, 1);
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("mesh-gate", "packet poll return", rc, 1);
+	expect_int("mesh-gate", "packet mesh calls", mesh_calls, 0);
+	expect_int("mesh-gate", "packet gro calls", gro_calls, 1);
+	expect_int("mesh-gate", "packet unmap calls", unmap_calls, 1);
+	expect_int("mesh-gate", "packet free calls", free_calls, 0);
+	read_obs(&core, &snap);
+	expect_int("mesh-gate", "packet total", snap.total, 1);
+	expect_int("mesh-gate", "packet both", snap.q[0][3], 1);
+
+	/* A PACKET_EXT frame taken by mesh is handed over once and finishes
+	 * the slot without GRO, notify, ext_take, unmap or free.
+	 */
+	init_core(&core);
+	put_desc(&core, 1, 0, 0x0002, NSS_N2H_BUFFER_PACKET_EXT);
+	publish_count(&core, 1, 1);
+	mesh_take = 1;
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("mesh-gate", "ext poll return", rc, 1);
+	expect_int("mesh-gate", "ext redir calls", redir_calls, 1);
+	expect_int("mesh-gate", "ext mesh calls", mesh_calls, 1);
+	expect_int("mesh-gate", "ext mesh type", mesh_last_type,
+		   NSS_N2H_BUFFER_PACKET_EXT);
+	expect_int("mesh-gate", "ext gro calls", gro_calls, 0);
+	expect_int("mesh-gate", "ext snoop calls", snoop_calls, 0);
+	expect_int("mesh-gate", "ext unmap calls", unmap_calls, 0);
+	expect_int("mesh-gate", "ext free calls", free_calls, 0);
+	expect_int("mesh-gate", "ext ext_take calls", ext_take_calls, 0);
+	expect_int("mesh-gate", "ext notify calls", notify_calls, 0);
+	read_obs(&core, &snap);
+	expect_int("mesh-gate", "ext total", snap.total, 0);
+
+	/* Redirect claims a matching PACKET before mesh is consulted. */
+	init_core(&core);
+	put_desc(&core, 1, 0, 0x0002, NSS_N2H_BUFFER_PACKET);
+	publish_count(&core, 1, 1);
+	redir_take = 1;
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("mesh-gate", "redir poll return", rc, 1);
+	expect_int("mesh-gate", "redir redir calls", redir_calls, 1);
+	expect_int("mesh-gate", "redir mesh calls", mesh_calls, 0);
+	expect_int("mesh-gate", "redir gro calls", gro_calls, 0);
+	expect_int("mesh-gate", "redir free calls", free_calls, 0);
+}
+
 int main(void)
 {
 	case_direct_data_recv();
 	case_poll_queue_wiring();
 	case_poll_batch_non_data_unknown();
 	case_poll_budget_and_wifili();
+	case_poll_mesh_gate();
 
 	if (failures) {
 		fprintf(stderr, "NSS-CSUM-OBS HARNESS FAILED: %d failure(s)\n",
