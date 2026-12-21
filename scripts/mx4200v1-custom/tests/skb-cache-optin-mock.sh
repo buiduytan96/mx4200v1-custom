@@ -23,7 +23,8 @@ grep -vFx "$OPT" "$TMP/default.config" > "$TMP/off.config"
 
 run_vc() {
 	local envflag="$1" cfg="$2"
-	if MX4200V1_SKB_CACHE="$envflag" bash "$VC" "$SEED" "$cfg" >"$TMP/out" 2>&1; then return 0; fi
+	if MX4200V1_SKB_CACHE="$envflag" MX4200V1_SKB_CACHE_TRIAL=0 \
+		bash "$VC" "$SEED" "$cfg" >"$TMP/out" 2>&1; then return 0; fi
 	return 1
 }
 # Default: no helper flag accepted, opt-in flag rejected.
