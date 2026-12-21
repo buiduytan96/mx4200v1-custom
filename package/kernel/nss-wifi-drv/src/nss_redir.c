@@ -365,12 +365,12 @@ static rx_handler_result_t nss_redir_rx(struct sk_buff **pskb)
 
 static struct nss_redir *nss_redir_of_node(u32 if_num)
 {
-	int i;
+	struct nss_redir *r;
 
-	for (i = 0; i < NSS_REDIR_MAX; i++)
-		if (READ_ONCE(nss_redir_tbl[i].n2h) == (int)if_num ||
-		    READ_ONCE(nss_redir_tbl[i].h2n) == (int)if_num)
-			return &nss_redir_tbl[i];
+	for (r = nss_redir_tbl; r < nss_redir_tbl + ARRAY_SIZE(nss_redir_tbl); r++)
+		if (READ_ONCE(r->n2h) == (int)if_num ||
+		    READ_ONCE(r->h2n) == (int)if_num)
+			return r;
 
 	return NULL;
 }
