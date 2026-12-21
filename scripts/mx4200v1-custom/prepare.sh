@@ -12,10 +12,19 @@ SEED=configs/mx4200v1-custom.config
 OVERLAY=custom-rootfs
 VERIFY="$ROOT/scripts/mx4200v1-custom/verify-config.sh"
 SKB_CACHE_2K="${MX4200V1_SKB_CACHE:-0}"
+SKB_CACHE_TRIAL="${MX4200V1_SKB_CACHE_TRIAL:-0}"
 case "$SKB_CACHE_2K" in
 	0|1) ;;
 	*) echo "MX4200V1_SKB_CACHE must be 0 or 1" >&2; exit 1 ;;
 esac
+case "$SKB_CACHE_TRIAL" in
+	0|1) ;;
+	*) echo "MX4200V1_SKB_CACHE_TRIAL must be 0 or 1" >&2; exit 1 ;;
+esac
+if [[ "$SKB_CACHE_TRIAL" == 1 && "$SKB_CACHE_2K" != 1 ]]; then
+	echo "MX4200V1_SKB_CACHE_TRIAL=1 requires MX4200V1_SKB_CACHE=1" >&2
+	exit 1
+fi
 if [[ "$SKB_CACHE_2K" == 1 ]]; then
 	[[ -f target/linux/qualcommax/patches-7.3/0999-net-core-skbuff-add-dma-2k-head-cache.patch ]] || {
 		echo "opt-in skb cache kernel patch missing" >&2; exit 1; }
@@ -81,6 +90,7 @@ if [[ -f files/etc/rc.local ]] &&
    cmp -s files/etc/rc.local <(printf '%s\n' "$LEGACY_RCLOCAL"); then
 	rm -f files/etc/rc.local
 fi
+bash scripts/mx4200v1-custom/trial/install.sh "$ROOT" "$ROOT/files" "$SKB_CACHE_TRIAL"
 chmod 0755 files/etc/uci-defaults/99-mx4200v1-custom
 chmod 0755 files/etc/uci-defaults/98-mx4200v1-openwifi
 chmod 0755 files/etc/init.d/mx4200v1-openwifi

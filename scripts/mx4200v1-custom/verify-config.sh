@@ -92,6 +92,15 @@ if grep -qE '^CONFIG_TARGET_qualcommax_(ipq60xx|ipq50xx)=y$' "$resolved"; then
 	fail=1
 fi
 
+skb_cache_trial="${MX4200V1_SKB_CACHE_TRIAL:-0}"
+case "$skb_cache_trial" in
+	0|1) ;;
+	*) echo "MX4200V1_SKB_CACHE_TRIAL must be 0 or 1" >&2; fail=1 ;;
+esac
+if [[ "${skb_cache_trial}" == 1 && "${MX4200V1_SKB_CACHE:-0}" != 1 ]]; then
+	echo "MX4200V1_SKB_CACHE_TRIAL=1 requires MX4200V1_SKB_CACHE=1" >&2
+	fail=1
+fi
 if [[ "${MX4200V1_SKB_CACHE:-0}" == 1 ]]; then
 	grep -qxF 'CONFIG_KERNEL_CFLAGS="-DNSS_SKB_CACHE_2K=1"' "$resolved" || {
 		echo "opt-in skb cache flag missing" >&2; fail=1; }

@@ -1,0 +1,46 @@
+--- nss-wifi.init
++++ nss-wifi.init
+@@ -25,6 +25,8 @@
+ # Paths are overridable only for offline tests; production uses /sys and /proc.
+ SYSFS="${NSS_WIFI_SYSFS:-/sys}"
+ PROCFS="${NSS_WIFI_PROCFS:-/proc}"
++# Image-local trial marker (only shipped by an explicit trial build).
++CACHE_TRIAL="${NSS_WIFI_CACHE_TRIAL:-/usr/share/nss-wifi/cache-trial}"
+ # Debug-only MX4DBG logger; absent helper or logger failure is a no-op.
+ MX4DBG_LIB="${MX4DBG_LIB:-/lib/mx4dbg.sh}"
+ [ -r "$MX4DBG_LIB" ] && . "$MX4DBG_LIB"
+@@ -39,7 +41,7 @@
+ }
+ 
+ start_service() {
+-	local dev dir fw i param qcn ready want
++	local dev dir fw i param qcn ready want params cache_explicit
+ 
+ 	[ "$(uci -q get nss-wifi.general.offload)" = "1" ] || {
+ 		mx4dbg WIFI_OFFLOAD "offload=0 action=host" || true
+@@ -111,7 +113,24 @@
+ 	#   uci add_list nss-wifi.general.param='payloads=32768'
+ 	fw=$(uci -q get nss-wifi.general.firmware) &&
+ 		printf %s "$fw" > "${SYSFS}/module/nss_wifi_drv/parameters/firmware"
+-	for param in $(uci -q get nss-wifi.general.param); do
++
++	params=$(uci -q get nss-wifi.general.param)
++	cache_explicit=0
++	for param in $params; do
++		case "$param" in
++		skb_cache_2k=*) cache_explicit=1 ;;
++		esac
++	done
++	# Image-local trial default: read-only UCI; never override an explicit
++	# skb_cache_2k entry, and fail closed if this module lacks the parameter.
++	if [ -f "$CACHE_TRIAL" ] && [ "$cache_explicit" = 0 ]; then
++		if echo 1 > "${SYSFS}/module/nss_wifi_drv/parameters/skb_cache_2k" 2>/dev/null; then
++			logger -t nss-wifi "cache_trial skb_cache_2k=1"
++		else
++			logger -t nss-wifi "cache_trial unsupported: skb_cache_2k unavailable"
++		fi
++	fi
++	for param in $params; do
+ 		echo "${param#*=}" > "${SYSFS}/module/nss_wifi_drv/parameters/${param%%=*}" 2>/dev/null &&
+ 			logger -t nss-wifi "$param"
+ 	done
