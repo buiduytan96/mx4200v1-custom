@@ -511,7 +511,22 @@ int nss_msg_init(struct nss_core *core);
 int nss_msg_send(struct nss_core *core, void *msg, size_t len);
 int nss_msg_send_quiet(struct nss_core *core, void *msg, size_t len);
 int nss_msg_transact(struct nss_core *core, void *msg, size_t len, size_t room);
-bool nss_msg_complete(struct nss_core *core, const struct n2h_descriptor *desc);
+
+/* True when the descriptor is carrying the message buffer back. The host
+ * matches on the address it handed out, so a reply is recognised without
+ * dereferencing anything the firmware wrote.
+ */
+static inline bool nss_msg_complete(struct nss_core *core,
+				    const struct n2h_descriptor *desc)
+{
+	if (desc->buffer != core->msg.dma)
+		return false;
+
+	complete(&core->msg.done);
+
+	return true;
+}
+
 int nss_msg_probe(struct nss_core *core, struct seq_file *s);
 void nss_msg_seen(struct nss_core *core, const struct nss_cmn_msg *ncm,
 		  u32 len);

@@ -50,20 +50,6 @@ int nss_msg_init(struct nss_core *core)
 	return 0;
 }
 
-/* True when the descriptor is carrying the message buffer back. The host
- * matches on the address it handed out, so a reply is recognised without
- * dereferencing anything the firmware wrote.
- */
-bool nss_msg_complete(struct nss_core *core, const struct n2h_descriptor *desc)
-{
-	if (desc->buffer != core->msg.dma)
-		return false;
-
-	complete(&core->msg.done);
-
-	return true;
-}
-
 /* What the firmware says when nothing asked it.
  *
  * Every unsolicited message is counted by type, and the first of each type
