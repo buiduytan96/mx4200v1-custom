@@ -13,6 +13,7 @@ OVERLAY=custom-rootfs
 VERIFY="$ROOT/scripts/mx4200v1-custom/verify-config.sh"
 SKB_CACHE_2K="${MX4200V1_SKB_CACHE:-0}"
 SKB_CACHE_TRIAL="${MX4200V1_SKB_CACHE_TRIAL:-0}"
+USB_EARLY="${MX4200V1_USB_EARLY:-0}"
 case "$SKB_CACHE_2K" in
 	0|1) ;;
 	*) echo "MX4200V1_SKB_CACHE must be 0 or 1" >&2; exit 1 ;;
@@ -20,6 +21,10 @@ esac
 case "$SKB_CACHE_TRIAL" in
 	0|1) ;;
 	*) echo "MX4200V1_SKB_CACHE_TRIAL must be 0 or 1" >&2; exit 1 ;;
+esac
+case "$USB_EARLY" in
+	0|1) ;;
+	*) echo "MX4200V1_USB_EARLY must be 0 or 1" >&2; exit 1 ;;
 esac
 if [[ "$SKB_CACHE_TRIAL" == 1 && "$SKB_CACHE_2K" != 1 ]]; then
 	echo "MX4200V1_SKB_CACHE_TRIAL=1 requires MX4200V1_SKB_CACHE=1" >&2
@@ -91,6 +96,7 @@ if [[ -f files/etc/rc.local ]] &&
 	rm -f files/etc/rc.local
 fi
 bash scripts/mx4200v1-custom/trial/install.sh "$ROOT" "$ROOT/files" "$SKB_CACHE_TRIAL"
+bash scripts/mx4200v1-custom/trial/usb-early.sh "$ROOT" "$ROOT/files" "$USB_EARLY"
 chmod 0755 files/etc/uci-defaults/99-mx4200v1-custom
 chmod 0755 files/etc/uci-defaults/98-mx4200v1-openwifi
 chmod 0755 files/etc/init.d/mx4200v1-openwifi
