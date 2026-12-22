@@ -80,8 +80,63 @@ static inline void nss_csum_diag_check(struct nss_csum_diag_batch *b,
 #define ETH_P_IP 0x0800
 #define ETH_P_IPV6 0x86dd
 #define VLAN_TAG_PRESENT 0x1000
+#define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
+#define IPPROTO_HOPOPTS 0
+#define IP_MF 0x2000
+#define IP_OFFSET 0x1fff
+typedef unsigned int __be32;
+typedef unsigned short __sum16;
+typedef unsigned short __be16;
 static inline u16 htons(u16 x) { return __builtin_bswap16(x); }
 static inline u16 ntohs(u16 x) { return __builtin_bswap16(x); }
+struct in6_addr { union { u8 u6_addr8[16]; __be32 s6_addr32[4]; }; };
+struct iphdr {
+	u8 ihl:4;
+	u8 version:4;
+	u8 tos;
+	__be16 tot_len;
+	__be16 id;
+	__be16 frag_off;
+	u8 ttl;
+	u8 protocol;
+	__sum16 check;
+	__be32 saddr;
+	__be32 daddr;
+};
+struct ipv6hdr {
+	u8 priority:4;
+	u8 version:4;
+	u8 flow_lbl[3];
+	__be16 payload_len;
+	u8 nexthdr;
+	u8 hop_limit;
+	struct in6_addr saddr;
+	struct in6_addr daddr;
+};
+struct tcphdr {
+	__be16 source;
+	__be16 dest;
+	__be32 seq;
+	__be32 ack_seq;
+	u16 res1:4;
+	u16 doff:4;
+	u16 fin:1;
+	u16 syn:1;
+	u16 rst:1;
+	u16 psh:1;
+	u16 ack:1;
+	u16 urg:1;
+	u16 ece:1;
+	u16 cwr:1;
+	__be16 window;
+	__sum16 check;
+	__be16 urg_ptr;
+};
+static inline bool ip_is_fragment(const struct iphdr *iph)
+{
+	return (iph->frag_off & htons(IP_MF | IP_OFFSET)) != 0;
+}
 #define PACKET_HOST 0
 #define PACKET_MULTICAST 3
 
@@ -110,7 +165,9 @@ struct nss_skb_cb {
 	u32 slot;
 };
 struct sk_buff {
-	unsigned char head[64];
+	unsigned char head[512];
+	unsigned char *data;
+	unsigned int len;
 	unsigned char cb[64] __attribute__((aligned(8)));
 	int ip_summed;
 	unsigned int pkt_type;
@@ -131,13 +188,19 @@ static inline bool skb_vlan_tag_present(const struct sk_buff *skb)
 #define skb_end_pointer(skb) ((skb)->head + sizeof((skb)->head))
 static inline unsigned char *skb_put(struct sk_buff *skb, unsigned int len)
 {
-	(void)len;
-	return skb->head;
+	unsigned char *p;
+
+	if (!skb->data)
+		skb->data = skb->head;
+	p = skb->data + skb->len;
+	skb->len += len;
+	return p;
 }
 static inline void skb_reserve(struct sk_buff *skb, int len)
 {
-	(void)skb;
-	(void)len;
+	if (!skb->data)
+		skb->data = skb->head;
+	skb->data += len;
 }
 struct net_device { int dummy; };
 struct napi_struct { int dummy; };
@@ -227,9 +290,15 @@ static u16 test_eth_proto = 0; /* htons(ETH_P_IP) when set by a case */
 static int gro_last_ip_summed;
 static dma_addr_t eth_type_trans(struct sk_buff *skb, struct net_device *dev)
 {
+	u16 proto = 0;
+
 	(void)dev;
+	memcpy(&proto, skb->data + 12, 2);
+	skb->data += ETH_HLEN;
+	skb->len -= ETH_HLEN;
 	skb->pkt_type = PACKET_HOST;
-	return test_eth_proto ? test_eth_proto : htons(ETH_P_IP);
+	skb->protocol = test_eth_proto ? test_eth_proto : proto;
+	return skb->protocol;
 }
 static void dev_sw_netstats_rx_add(struct net_device *dev, u32 len)
 {
@@ -520,6 +589,10 @@ static void case_direct_data_recv(void)
 		for (c = 0; c < sizeof(flags) / sizeof(flags[0]); c++) {
 			int before = gro_calls;
 
+			/* Zeroed head: ihl 0, so even a flagged frame
+			 * fails the hardened header checks closed. */
+			skb.data = skb.head;
+			skb.len = 0;
 			desc.bit_flags = flags[c];
 			skb.ip_summed = c == 6 ? CHECKSUM_COMPLETE :
 						 CHECKSUM_NONE;
@@ -531,8 +604,6 @@ static void case_direct_data_recv(void)
 			expect_int("valid", "ip_summed guarded",
 				   skb.ip_summed,
 				   c == 6 ? CHECKSUM_COMPLETE :
-				   (flags[c] & 0x0002) ?
-					    CHECKSUM_UNNECESSARY :
 					    CHECKSUM_NONE);
 			expect_int("valid", "gro saw ip_summed",
 				   gro_last_ip_summed, skb.ip_summed);
@@ -545,12 +616,16 @@ static void case_direct_data_recv(void)
 
 	/* obsq < 0 (non-data N2H queue) is not counted. */
 	memset(&batch, 0, sizeof(batch));
+	skb.data = skb.head;
+	skb.len = 0;
 	if (!nss_data_recv(&core, NULL, &desc, &skb, &batch, NULL, -1))
 		fail("no-queue", "packet rejected only for queue scope");
 	expect_int("no-queue", "batch total", batch.count[0] +
 		   batch.count[1] + batch.count[2] + batch.count[3], 0);
 
 	/* A NULL accumulator is tolerated by the observer hook. */
+	skb.data = skb.head;
+	skb.len = 0;
 	if (!nss_data_recv(&core, NULL, &desc, &skb, NULL, NULL, 0))
 		fail("null-batch", "NULL batch rejected packet");
 }
@@ -778,6 +853,50 @@ static void case_poll_mesh_gate(void)
 	expect_int("mesh-gate", "redir free calls", free_calls, 0);
 }
 
+enum guard_kind {
+	G_V4TCP, G_V4UDP, G_V4FRAG, G_V4IHL6, G_V4LENMIS,
+	G_V6TCP, G_V6UDP, G_V6EXT, G_V6FRAG, G_V6LENMIS,
+};
+
+/* Build eth+IP+L4 bytes into the zeroed head; payload_len is the full
+ * frame length in desc. TCP bodies carry doff=5 like the diag fixtures.
+ */
+static void guard_fill(struct sk_buff *skb, int kind, unsigned int payload_len)
+{
+	unsigned char *ip = skb->head + ETH_HLEN;
+	unsigned int iplen = payload_len - ETH_HLEN;
+
+	if (kind >= G_V6TCP) {
+		u16 plen = (u16)(iplen - 40);
+
+		skb->head[12] = 0x86;
+		skb->head[13] = 0xdd;
+		ip[0] = 0x60;
+		if (kind == G_V6LENMIS)
+			plen++;
+		ip[4] = (u8)(plen >> 8);
+		ip[5] = (u8)plen;
+		ip[6] = kind == G_V6EXT ? IPPROTO_HOPOPTS :
+			kind == G_V6UDP ? IPPROTO_UDP :
+			kind == G_V6FRAG ? 44 : IPPROTO_TCP;
+		ip[40 + 12] = 0x50;
+	} else {
+		u16 tot = (u16)iplen;
+
+		skb->head[12] = 0x08;
+		skb->head[13] = 0x00;
+		ip[0] = kind == G_V4IHL6 ? 0x46 : 0x45;
+		if (kind == G_V4LENMIS)
+			tot++;
+		ip[2] = (u8)(tot >> 8);
+		ip[3] = (u8)tot;
+		if (kind == G_V4FRAG)
+			ip[6] = 0x20; /* MF */
+		ip[9] = kind == G_V4UDP ? IPPROTO_UDP : IPPROTO_TCP;
+		ip[20 + 12] = 0x50;
+	}
+}
+
 static void case_csum_unnecessary_guards(void)
 {
 	struct nss_core core;
@@ -789,16 +908,17 @@ static void case_csum_unnecessary_guards(void)
 	desc.interface_num = 3;
 	desc.buffer = 0x1000;
 	desc.buffer_len = NSS_EMPTY_BUFFER_ALLOC;
-	desc.payload_len = 64;
+	desc.payload_len = 128;
 	desc.payload_offs = 0;
 	desc.buffer_type = NSS_N2H_BUFFER_PACKET;
 	desc.opaque = (uintptr_t)&skb;
 	NSS_SKB_CB(&skb)->dma = desc.buffer;
 
-#define GUARD_CASE(name, flags_, proto_, summed_, nonlinear_, vlan_, encap_, want_) do { \
+#define GUARD_CASE(name, flags_, proto_, kind_, summed_, nonlinear_, vlan_, encap_, want_) do { \
 		memset(&skb, 0, sizeof(skb)); \
 		desc.bit_flags = (flags_); \
 		test_eth_proto = (proto_); \
+		guard_fill(&skb, (kind_), desc.payload_len); \
 		skb.ip_summed = (summed_); \
 		skb.data_len = (nonlinear_) ? 1 : 0; \
 		skb.vlan_tci = (vlan_) ? VLAN_TAG_PRESENT : 0; \
@@ -810,21 +930,37 @@ static void case_csum_unnecessary_guards(void)
 		expect_int(name, "gro ip_summed", gro_last_ip_summed, (want_)); \
 	} while (0)
 
-	GUARD_CASE("csum-set-ip", 0x0002, htons(ETH_P_IP),
+	GUARD_CASE("csum-set-v4tcp", 0x0002, 0, G_V4TCP,
 		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_UNNECESSARY);
-	GUARD_CASE("csum-set-ipv6", 0x0003, htons(ETH_P_IPV6),
+	GUARD_CASE("csum-set-v6tcp", 0x0003, 0, G_V6TCP,
 		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_UNNECESSARY);
-	GUARD_CASE("csum-clear-ip", 0x0001, htons(ETH_P_IP),
+	GUARD_CASE("csum-clear-v4tcp", 0x0001, 0, G_V4TCP,
 		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
-	GUARD_CASE("csum-set-nonip", 0x0002, htons(0x0806),
+	GUARD_CASE("csum-set-v4udp", 0x0002, 0, G_V4UDP,
 		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
-	GUARD_CASE("csum-set-complete", 0x0002, htons(ETH_P_IP),
+	GUARD_CASE("csum-set-v6udp", 0x0002, 0, G_V6UDP,
+		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
+	GUARD_CASE("csum-set-v4frag", 0x0002, 0, G_V4FRAG,
+		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
+	GUARD_CASE("csum-set-v4ihl6", 0x0002, 0, G_V4IHL6,
+		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
+	GUARD_CASE("csum-set-v6ext", 0x0002, 0, G_V6EXT,
+		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
+	GUARD_CASE("csum-set-v6frag", 0x0002, 0, G_V6FRAG,
+		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
+	GUARD_CASE("csum-set-v4lenmis", 0x0002, 0, G_V4LENMIS,
+		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
+	GUARD_CASE("csum-set-v6lenmis", 0x0002, 0, G_V6LENMIS,
+		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
+	GUARD_CASE("csum-set-nonip", 0x0002, htons(0x0806), G_V4TCP,
+		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
+	GUARD_CASE("csum-set-complete", 0x0002, 0, G_V4TCP,
 		   CHECKSUM_COMPLETE, 0, 0, 0, CHECKSUM_COMPLETE);
-	GUARD_CASE("csum-set-nonlinear", 0x0002, htons(ETH_P_IP),
+	GUARD_CASE("csum-set-nonlinear", 0x0002, 0, G_V4TCP,
 		   CHECKSUM_NONE, 1, 0, 0, CHECKSUM_NONE);
-	GUARD_CASE("csum-set-vlan", 0x0002, htons(ETH_P_IP),
+	GUARD_CASE("csum-set-vlan", 0x0002, 0, G_V4TCP,
 		   CHECKSUM_NONE, 0, 1, 0, CHECKSUM_NONE);
-	GUARD_CASE("csum-set-encap", 0x0002, htons(ETH_P_IP),
+	GUARD_CASE("csum-set-encap", 0x0002, 0, G_V4TCP,
 		   CHECKSUM_NONE, 0, 0, 1, CHECKSUM_NONE);
 #undef GUARD_CASE
 	test_eth_proto = 0;

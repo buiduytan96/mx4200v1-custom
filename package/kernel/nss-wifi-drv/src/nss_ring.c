@@ -159,14 +159,17 @@ static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
 	/* A firmware L4-valid verdict lets GRO skip the software transport
 	 * checksum. This runs only after the observer and diagnostic hooks
 	 * above, so a selected packet is still audited by the diagnostic,
-	 * which requires CHECKSUM_NONE. The guards mirror the diagnostic
-	 * fail-closed classes checkable from skb state alone, without
-	 * parsing headers: checksum state, nonlinear, VLAN tag or
-	 * encapsulation, and plain IP/IPv6 ethertype. Header-dependent
-	 * classes (transport protocol, fragments, IP options or extension
-	 * headers, length agreement) need header parsing and are not
-	 * re-checked here; they rest on the flag semantics, while the
-	 * diagnostic keeps auditing its eligible subset.
+	 * which requires CHECKSUM_NONE.
+	 *
+	 * Eligibility mirrors nss_csum_diag_check_selected() exactly, minus
+	 * its checksum computation: linear skb, CHECKSUM_NONE, no VLAN tag
+	 * or encapsulation, plain IP/IPv6 ethertype, then the header
+	 * classes the diagnostic validates (TCP only, no fragments, no IP
+	 * options or extension headers, header lengths agreeing with
+	 * skb->len). UDP is excluded on purpose: the diagnostic only ever
+	 * validated TCP, so a UDP verdict was never audited and stays
+	 * CHECKSUM_NONE here. Headers are read from skb->data only after
+	 * skb->len proves they fit; any doubt leaves ip_summed unchanged.
 	 */
 	if ((desc->bit_flags &
 	     NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID) &&
@@ -174,9 +177,58 @@ static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
 	    !skb_is_nonlinear(skb) &&
 	    !skb_vlan_tag_present(skb) &&
 	    !skb->encapsulation &&
-	    (skb->protocol == htons(ETH_P_IP) ||
-	     skb->protocol == htons(ETH_P_IPV6)))
-		skb->ip_summed = CHECKSUM_UNNECESSARY;
+	    skb->data) {
+		const struct iphdr *iph;
+		const struct ipv6hdr *ip6;
+		const struct tcphdr *th;
+		unsigned int l4_off = 0, l4_len = 0;
+		bool ok = false;
+
+		if (skb->protocol == htons(ETH_P_IP)) {
+			if (skb->len >= sizeof(struct iphdr)) {
+				iph = (const struct iphdr *)skb->data;
+				if (iph->version == 4 && iph->ihl == 5 &&
+				    !ip_is_fragment(iph) &&
+				    iph->protocol == IPPROTO_TCP) {
+					u32 tot = ntohs(iph->tot_len);
+					u32 off = (u32)iph->ihl * 4;
+
+					if (tot == skb->len &&
+					    tot >= off + sizeof(struct tcphdr)) {
+						l4_off = off;
+						l4_len = tot - off;
+						ok = true;
+					}
+				}
+			}
+		} else if (skb->protocol == htons(ETH_P_IPV6)) {
+			/* nexthdr directly TCP: no extension header and
+			 * no fragment header precedes the transport.
+			 */
+			if (skb->len >= sizeof(struct ipv6hdr)) {
+				ip6 = (const struct ipv6hdr *)skb->data;
+				if (ip6->version == 6 &&
+				    ip6->nexthdr == IPPROTO_TCP) {
+					u32 plen = ntohs(ip6->payload_len);
+
+					if (plen >= sizeof(struct tcphdr) &&
+					    plen + sizeof(struct ipv6hdr) ==
+						    skb->len) {
+						l4_off = sizeof(struct ipv6hdr);
+						l4_len = plen;
+						ok = true;
+					}
+				}
+			}
+		}
+		if (ok) {
+			th = (const struct tcphdr *)(skb->data + l4_off);
+			if (th->doff < 5 || (u32)th->doff * 4 > l4_len)
+				ok = false;
+		}
+		if (ok)
+			skb->ip_summed = CHECKSUM_UNNECESSARY;
+	}
 	napi_gro_receive(napi, skb);
 
 	return true;

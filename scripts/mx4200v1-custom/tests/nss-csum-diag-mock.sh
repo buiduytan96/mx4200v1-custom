@@ -244,6 +244,18 @@ need '!skb_vlan_tag_present(skb)' "$SRC/nss_ring.c" "VLAN guard"
 need '!skb->encapsulation' "$SRC/nss_ring.c" "encapsulation guard"
 need 'skb->protocol == htons(ETH_P_IP)' "$SRC/nss_ring.c" "IPv4 ethertype guard"
 need 'skb->protocol == htons(ETH_P_IPV6)' "$SRC/nss_ring.c" "IPv6 ethertype guard"
+need 'iph->version == 4 && iph->ihl == 5' "$SRC/nss_ring.c" "ring IPv4 version/ihl==5 guard"
+need '!ip_is_fragment(iph)' "$SRC/nss_ring.c" "ring IPv4 fragment guard"
+need 'iph->protocol == IPPROTO_TCP' "$SRC/nss_ring.c" "ring IPv4 TCP-only guard (UDP stays NONE)"
+need 'tot == skb->len' "$SRC/nss_ring.c" "ring IPv4 tot_len agreement guard"
+need 'tot >= off + sizeof(struct tcphdr)' "$SRC/nss_ring.c" "ring IPv4 tot_len minimum guard"
+need 'ip6->version == 6' "$SRC/nss_ring.c" "ring IPv6 version guard"
+need 'ip6->nexthdr == IPPROTO_TCP' "$SRC/nss_ring.c" "ring IPv6 nexthdr-directly-TCP guard"
+need 'plen + sizeof(struct ipv6hdr) ==' "$SRC/nss_ring.c" "ring IPv6 payload_len agreement guard"
+need 'th->doff < 5 || (u32)th->doff * 4 > l4_len' "$SRC/nss_ring.c" "ring TCP doff guard"
+need 'skb->len >= sizeof(struct iphdr)' "$SRC/nss_ring.c" "ring IPv4 length-before-deref guard"
+need 'skb->len >= sizeof(struct ipv6hdr)' "$SRC/nss_ring.c" "ring IPv6 length-before-deref guard"
+reject 'IPPROTO_UDP' "$SRC/nss_ring.c" "ring must not admit UDP to CHECKSUM_UNNECESSARY"
 [ "$(grep -c 'skb->ip_summed = CHECKSUM_UNNECESSARY;' "$SRC/nss_ring.c")" -eq 1 ] || {
 	echo "NSS-CSUM-DIAG MOCK FAILED: expected one guarded ip_summed assignment" >&2
 	exit 1
