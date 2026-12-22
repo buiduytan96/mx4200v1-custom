@@ -1,0 +1,177 @@
+From: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
+Subject: [PATCH] usb: mx4dbg: sample xHCI PORTSC before and after HCRST
+
+Take one passive PORTSC sample per hardware port immediately before
+HCRST (after xhci_halt() succeeds) and one immediately after
+xhci_reset() succeeds, both in xhci_gen_setup() on the primary HCD.
+This brackets HCRST so a port that is connected before the reset and
+disconnected after it can be told apart from one that was already
+disconnected before Linux reset the controller. The existing 0992
+init sample is post-RUN and cannot make that distinction. After
+xhci_mem_init() populates the port structures, one additional line
+per hwport reports its roothub mapping from those software fields
+only (no extra MMIO); bus=-1 marks a roothub HCD not yet assigned
+at primary setup time.
+
+Safety gates, all fail-closed with no PORTSC read on failure:
+- only when the 0995 mx4dbg_link_trace guard is set (MX4200v1; the
+  board enables a single DWC3/xHCI controller, USB0);
+- max_ports in 1..MAX_HC_PORTS and every PORTSC inside the mapped
+  MMIO window (hcd->rsrc_len bounds vs op_regs offset);
+- USBSTS read first: reject all-ones, require HCHalted set and CNR
+  clear, so no port register is touched while the controller is
+  running, resetting, or not ready;
+- reject an all-ones PORTSC read;
+- port-map lines read only already-populated software fields
+  (rhub/hcd_portnum), bounds- and pointer-checked, with no MMIO.
+
+No writes, delays, polls, resets, or timing changes. PORTSC reads do
+not clear the RW1C change bits. The pre sample still follows the
+existing DWC3 host-init port cleanup and xhci_halt(), so it is a
+pre-HCRST (not bootloader-handoff) observation.
+
+Signed-off-by: buiduytan96 <5728654+buiduytan96@users.noreply.github.com>
+---
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -5428,6 +5428,114 @@
+ 	xhci->usb3_rhub.hcd = hcd;
+ }
+ 
++/*
++ * MX4DBG: one passive PORTSC sample per hardware port, only when the
++ * HC is halted and CNR is clear. No writes; PORTSC reads do not clear
++ * the RW1C change bits. Called once before HCRST (after xhci_halt()
++ * succeeds) and once after xhci_reset() succeeds, both from
++ * xhci_gen_setup() on the primary HCD only.
++ */
++static void xhci_mx4dbg_hcrst_portsc_sample(struct xhci_hcd *xhci,
++					    struct usb_hcd *hcd,
++					    const char *side)
++{
++	u64 op_off;
++	u64 rsrc_len;
++	u32 sts;
++	unsigned int i;
++
++	if (!xhci->mx4dbg_link_trace || !hcd->regs || !xhci->op_regs ||
++	    !hcd->rsrc_len)
++		return;
++
++	if (!xhci->max_ports || xhci->max_ports > MAX_HC_PORTS) {
++		pr_info("MX4DBG evt=USB_XHCI_HCRST_PORTSC side=%s result=skip reason=maxports maxports=%u\n",
++			side, xhci->max_ports);
++		return;
++	}
++
++	/* Every PORTSC read must stay inside the mapped MMIO window. */
++	op_off = (u64)((u8 *)xhci->op_regs - (u8 *)hcd->regs);
++	rsrc_len = hcd->rsrc_len;
++	if (op_off > rsrc_len ||
++	    offsetof(struct xhci_op_regs, port_regs) > rsrc_len - op_off ||
++	    (u64)xhci->max_ports * sizeof(struct xhci_port_regs) >
++		rsrc_len - op_off - offsetof(struct xhci_op_regs, port_regs)) {
++		pr_info("MX4DBG evt=USB_XHCI_HCRST_PORTSC side=%s result=skip reason=bounds\n",
++			side);
++		return;
++	}
++
++	sts = readl(&xhci->op_regs->status);
++	if (sts == U32_MAX || (sts & STS_CNR) || !(sts & STS_HALT)) {
++		pr_info("MX4DBG evt=USB_XHCI_HCRST_PORTSC side=%s result=skip reason=not_ready sts=0x%08x\n",
++			side, sts);
++		return;
++	}
++
++	for (i = 0; i < xhci->max_ports; i++) {
++		u32 portsc = readl(&xhci->op_regs->port_regs[i].portsc);
++
++		if (portsc == U32_MAX) {
++			pr_info("MX4DBG evt=USB_XHCI_HCRST_PORTSC side=%s result=fail hwport=%u sts=0x%08x\n",
++				side, i, sts);
++			return;
++		}
++		pr_info("MX4DBG evt=USB_XHCI_HCRST_PORTSC side=%s hwport=%u sts=0x%08x portsc=0x%08x\n",
++			side, i, sts, portsc);
++	}
++}
++
++/*
++ * MX4DBG: report hwport -> roothub mapping from the port structures
++ * xhci_mem_init() already populated (rhub/hcd_portnum). Software
++ * fields only: no MMIO access. bus=-1 when the roothub HCD (and its
++ * bus number) is not assigned yet at primary setup time.
++ */
++static void xhci_mx4dbg_hcrst_port_map(struct xhci_hcd *xhci)
++{
++	unsigned int i;
++
++	if (!xhci->mx4dbg_link_trace || !xhci->hw_ports)
++		return;
++
++	for (i = 0; i < xhci->max_ports; i++) {
++		struct xhci_port *port = &xhci->hw_ports[i];
++		const char *proto;
++		int busnum = -1;
++		int portnum;
++
++		if (!port->rhub) {
++			pr_info("MX4DBG evt=USB_XHCI_HCRST_PORTMAP hwport=%u result=unmapped\n",
++				i);
++			continue;
++		}
++
++		if (port->rhub == &xhci->usb2_rhub)
++			proto = "usb2";
++		else if (port->rhub == &xhci->usb3_rhub)
++			proto = "usb3";
++		else
++			proto = "unknown";
++
++		portnum = port->hcd_portnum;
++		if (portnum < 0 || portnum == DUPLICATE_ENTRY ||
++		    !port->rhub->ports ||
++		    portnum >= (int)port->rhub->num_ports ||
++		    port->rhub->ports[portnum] != port) {
++			pr_info("MX4DBG evt=USB_XHCI_HCRST_PORTMAP hwport=%u proto=%s result=inconsistent hcd_portnum=%d\n",
++				i, proto, portnum);
++			continue;
++		}
++
++		if (port->rhub->hcd && port->rhub->hcd->self.busnum > 0)
++			busnum = port->rhub->hcd->self.busnum;
++
++		pr_info("MX4DBG evt=USB_XHCI_HCRST_PORTMAP hwport=%u proto=%s bus=%d port=%u\n",
++			i, proto, busnum, (unsigned int)portnum + 1);
++	}
++}
++
+ int xhci_gen_setup(struct usb_hcd *hcd, xhci_get_quirks_t get_quirks)
+ {
+ 	struct xhci_hcd		*xhci;
+@@ -5513,7 +5621,8 @@
+ 	/* Make sure the HC is halted. */
+ 	retval = xhci_halt(xhci);
+ 	if (retval)
+ 		return retval;
++	xhci_mx4dbg_hcrst_portsc_sample(xhci, hcd, "pre_hcrst");
+ 
+ 	xhci_zero_64b_regs(xhci);
+ 
+@@ -5522,6 +5631,7 @@
+ 	retval = xhci_reset(xhci, XHCI_RESET_LONG_USEC);
+ 	if (retval)
+ 		return retval;
++	xhci_mx4dbg_hcrst_portsc_sample(xhci, hcd, "post_hcrst");
+ 	xhci_dbg(xhci, "Reset complete\n");
+ 
+ 	/*
+@@ -5633,7 +5743,8 @@
+ 	if (xhci_hcd_is_usb3(hcd))
+ 		xhci_hcd_init_usb3_data(xhci, hcd);
+ 	else
+ 		xhci_hcd_init_usb2_data(xhci, hcd);
+ 
++	xhci_mx4dbg_hcrst_port_map(xhci);
+ 	xhci_info(xhci, "hcc params 0x%08x hci version 0x%x quirks 0x%016llx\n",
+ 		  xhci->hcc_params, xhci->hci_version, xhci->quirks);
