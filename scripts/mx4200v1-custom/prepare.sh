@@ -107,7 +107,11 @@ fi
 if [[ -f files/etc/init.d/mx4dbg ]]; then
 	chmod 0755 files/etc/init.d/mx4dbg
 fi
+if [[ -f files/etc/init.d/usb-vbus-reset ]]; then
+	chmod 0755 files/etc/init.d/usb-vbus-reset
+fi
 mkdir -p files/etc/rc.d
 ln -sfn ../init.d/mx4dbg files/etc/rc.d/S97mx4dbg
 ln -sfn ../init.d/mx4200v1-openwifi files/etc/rc.d/S21mx4200v1-openwifi
+ln -sfn ../init.d/usb-vbus-reset files/etc/rc.d/S12usb-vbus-reset
 echo "prepare OK: pinned feeds, verified config, overlay copied to files/"

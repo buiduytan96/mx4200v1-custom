@@ -1,0 +1,51 @@
+#!/bin/sh /etc/rc.common
+# MX4200v1 (Chiron) USB VBUS power-cycle via TLMM GPIO30 (USB_PWR_EN).
+# Matches the OEM service_usb.sh sequence (low 5 s, then high) so a device
+# present before the USB3 host is ready re-attaches at SuperSpeed.
+# gpiolib bases are dynamic on 7.3: resolve the 1000000.pinctrl chip base.
+
+START=12
+SYS="${USB_VBUS_SYSFS:-/sys}"
+MOUNTS="${USB_VBUS_PROC_MOUNTS:-/proc/mounts}"
+DELAY="${USB_VBUS_DELAY:-5}"
+
+find_gpio_num() {
+	local chip label base
+	for chip in "$SYS"/class/gpio/gpiochip*; do
+		[ -d "$chip" ] || continue
+		label=$(cat "$chip/label" 2>/dev/null) || continue
+		[ "$label" = "1000000.pinctrl" ] || continue
+		base=$(cat "$chip/base" 2>/dev/null) || return 1
+		case "$base" in ''|*[!0-9]*) return 1 ;; esac
+		echo $((base + 30))
+		return 0
+	done
+	return 1
+}
+
+reset_usb_vbus() {
+	local num
+	if grep -qE '^/dev/sd[a-z]' "$MOUNTS" 2>/dev/null; then
+		logger -t usb-vbus-reset "USB block device mounted; skipping VBUS reset"
+		return 0
+	fi
+	num=$(find_gpio_num) || { logger -t usb-vbus-reset "TLMM gpiochip not found"; return 0; }
+	if [ ! -d "$SYS/class/gpio/gpio$num" ]; then
+		echo "$num" > "$SYS/class/gpio/export" 2>/dev/null ||
+			{ logger -t usb-vbus-reset "gpio$num export failed"; return 0; }
+	fi
+	echo out > "$SYS/class/gpio/gpio$num/direction" 2>/dev/null || return 0
+	echo 0 > "$SYS/class/gpio/gpio$num/value" || return 0
+	sleep "$DELAY"
+	echo 1 > "$SYS/class/gpio/gpio$num/value" || return 0
+	logger -t usb-vbus-reset "reset USB VBUS via GPIO $num"
+}
+
+start() {
+	reset_usb_vbus >/dev/null 2>&1 &
+	return 0
+}
+
+boot() {
+	start "$@"
+}

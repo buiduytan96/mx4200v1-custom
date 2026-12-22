@@ -255,6 +255,10 @@ cmp -s "$tmp/rootfs/lib/upgrade/platform.sh" "$ROOT/target/linux/qualcommax/ipq8
 	fail "debug overlay must not ship etc/rc.local"
 cmp -s "$tmp/rootfs/etc/init.d/mx4dbg" "$ROOT/custom-rootfs/etc/init.d/mx4dbg" ||
 	fail "rootfs mx4dbg init service does not match overlay source"
+cmp -s "$tmp/rootfs/etc/init.d/usb-vbus-reset" "$ROOT/custom-rootfs/etc/init.d/usb-vbus-reset" ||
+	fail "rootfs usb-vbus-reset init service does not match overlay source"
+[[ "$(readlink "$tmp/rootfs/etc/rc.d/S12usb-vbus-reset")" = "../init.d/usb-vbus-reset" ]] ||
+	fail "rootfs S12usb-vbus-reset symlink missing or wrong"
 for rel in \
 	lib/mx4200v1-openwifi.sh \
 	lib/preinit/81_mx4200v1_openwifi \
