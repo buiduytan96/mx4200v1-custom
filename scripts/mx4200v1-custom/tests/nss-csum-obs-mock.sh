@@ -92,14 +92,33 @@ need 'MX4DBG evt=NSS_CSUM_OBS result=fail file=n2h_csum' "$SRC/nss_core.c" "fail
 need 'emit(ctx, "diag_version", 2);' "$SRC/nss_diag.h" "legacy diag schema version"
 reject 'csum_obs' "$SRC/nss_diag.h" "legacy diag must not depend on observer"
 
-# Observer hot path: no atomics, no packet content reads, no printk, no
-# checksum verdict mutation. Only metadata bit_flags is classified.
+# Observer hot path: no atomics, no packet content reads, no printk.
+# Only metadata bit_flags is classified by the observer. The ring RX path
+# may set CHECKSUM_UNNECESSARY only under the guarded L4-valid condition
+# in nss_data_recv (after the observer/diag hooks, before GRO).
 reject 'atomic64_|atomic_inc|atomic_add' "$SRC/nss_csum_obs.h" "no atomics in observer"
 reject 'printk|pr_info|pr_err|pr_warn|dev_warn|netdev_' "$SRC/nss_csum_obs.h" "no print in observer"
 reject 'skb->data|skb_headlen|skb_copy|payload' "$SRC/nss_csum_obs.h" "no packet content access"
-reject 'ip_summed[[:space:]]*=[^=]' "$SRC/nss_ring.c" "no ip_summed assignment in ring RX"
-reject 'CHECKSUM_UNNECESSARY' "$SRC/nss_ring.c" "ring must not set CHECKSUM_UNNECESSARY"
+need 'skb->ip_summed = CHECKSUM_UNNECESSARY;' "$SRC/nss_ring.c" "guarded CHECKSUM_UNNECESSARY in ring RX"
+need 'NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID' "$SRC/nss_ring.c" "L4-valid flag guard"
+need 'skb->ip_summed == CHECKSUM_NONE' "$SRC/nss_ring.c" "checksum-state guard"
+need '!skb_is_nonlinear(skb)' "$SRC/nss_ring.c" "nonlinear guard"
+need '!skb_vlan_tag_present(skb)' "$SRC/nss_ring.c" "VLAN guard"
+need '!skb->encapsulation' "$SRC/nss_ring.c" "encapsulation guard"
+need 'skb->protocol == htons(ETH_P_IP)' "$SRC/nss_ring.c" "IPv4 ethertype guard"
+need 'skb->protocol == htons(ETH_P_IPV6)' "$SRC/nss_ring.c" "IPv6 ethertype guard"
 reject 'CHECKSUM_UNNECESSARY' "$SRC/nss_csum_obs.h" "header must not set CHECKSUM_UNNECESSARY"
+[ "$(grep -c 'skb->ip_summed = CHECKSUM_UNNECESSARY;' "$SRC/nss_ring.c")" -eq 1 ] || {
+	echo "NSS-CSUM-OBS MOCK FAILED: expected one guarded ip_summed assignment" >&2
+	exit 1
+}
+set_line=$(grep -n 'skb->ip_summed = CHECKSUM_UNNECESSARY;' "$SRC/nss_ring.c" | cut -d: -f1)
+obs_line=$(grep -n 'nss_csum_obs_note(csum_obs' "$SRC/nss_ring.c" | cut -d: -f1)
+gro_line=$(grep -n 'napi_gro_receive(napi, skb);' "$SRC/nss_ring.c" | cut -d: -f1)
+[ "$obs_line" -lt "$set_line" ] && [ "$set_line" -lt "$gro_line" ] || {
+	echo "NSS-CSUM-OBS MOCK FAILED: CHECKSUM_UNNECESSARY must follow observer hook and precede GRO" >&2
+	exit 1
+}
 reject 'pr_(info|err|warn).*nss_csum_obs_' "$SRC/nss_ring.c" "no per-packet logging"
 
 [ "$(grep -c 'nss_csum_obs_reset(&core->csum_obs);' "$SRC/nss_ring.c")" -eq 1 ] || {
@@ -126,4 +145,4 @@ next_line=$(grep -n '^next:' "$SRC/nss_ring.c" | cut -d: -f1)
 	echo "NSS-CSUM-OBS MOCK FAILED: batch flush must be outside the descriptor loop" >&2
 	exit 1
 }
-echo "NSS-CSUM-OBS MOCK OK: unit + real nss_data_recv/nss_poll_n2h harness, READ_ONCE/WRITE_ONCE updates+reset, flush-before-complete/enable and budget-exhausted checks, flush-after-rearm mutation, ABI offset/flag checks, read-only debugfs, reset lifecycle, no atomics/printk/ip_summed change, legacy diag intact"
+echo "NSS-CSUM-OBS MOCK OK: unit + real nss_data_recv/nss_poll_n2h harness, READ_ONCE/WRITE_ONCE updates+reset, flush-before-complete/enable and budget-exhausted checks, flush-after-rearm mutation, ABI offset/flag checks, read-only debugfs, reset lifecycle, no atomics/printk, guarded CHECKSUM_UNNECESSARY only, legacy diag intact"

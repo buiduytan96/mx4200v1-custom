@@ -155,6 +155,28 @@ static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
 		nss_csum_obs_note(csum_obs, desc->bit_flags);
 	if (csum_diag && csum_qid >= 0)
 		nss_csum_diag_check(csum_diag, skb, desc->bit_flags);
+
+	/* A firmware L4-valid verdict lets GRO skip the software transport
+	 * checksum. This runs only after the observer and diagnostic hooks
+	 * above, so a selected packet is still audited by the diagnostic,
+	 * which requires CHECKSUM_NONE. The guards mirror the diagnostic
+	 * fail-closed classes checkable from skb state alone, without
+	 * parsing headers: checksum state, nonlinear, VLAN tag or
+	 * encapsulation, and plain IP/IPv6 ethertype. Header-dependent
+	 * classes (transport protocol, fragments, IP options or extension
+	 * headers, length agreement) need header parsing and are not
+	 * re-checked here; they rest on the flag semantics, while the
+	 * diagnostic keeps auditing its eligible subset.
+	 */
+	if ((desc->bit_flags &
+	     NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID) &&
+	    skb->ip_summed == CHECKSUM_NONE &&
+	    !skb_is_nonlinear(skb) &&
+	    !skb_vlan_tag_present(skb) &&
+	    !skb->encapsulation &&
+	    (skb->protocol == htons(ETH_P_IP) ||
+	     skb->protocol == htons(ETH_P_IPV6)))
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
 	napi_gro_receive(napi, skb);
 
 	return true;

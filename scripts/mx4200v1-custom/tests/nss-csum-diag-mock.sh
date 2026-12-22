@@ -235,7 +235,19 @@ need 'version=2 sample_divisor=128' \
 
 # Hard safety/scope limits on the diagnostic and existing path.
 reject 'skb->[A-Za-z0-9_]+[[:space:]]*=[^=]' "$SRC/nss_csum_diag.h" "diagnostic must not write skb fields"
-reject 'ip_summed[[:space:]]*=[^=]' "$SRC/nss_ring.c" "ring RX must not assign ip_summed"
+# Ring RX assigns ip_summed only in the single guarded L4-valid block,
+# which must sit after the diagnostic hook and before GRO (checked below).
+need 'skb->ip_summed = CHECKSUM_UNNECESSARY;' "$SRC/nss_ring.c" "guarded CHECKSUM_UNNECESSARY in ring RX"
+need 'skb->ip_summed == CHECKSUM_NONE' "$SRC/nss_ring.c" "checksum-state guard"
+need '!skb_is_nonlinear(skb)' "$SRC/nss_ring.c" "nonlinear guard"
+need '!skb_vlan_tag_present(skb)' "$SRC/nss_ring.c" "VLAN guard"
+need '!skb->encapsulation' "$SRC/nss_ring.c" "encapsulation guard"
+need 'skb->protocol == htons(ETH_P_IP)' "$SRC/nss_ring.c" "IPv4 ethertype guard"
+need 'skb->protocol == htons(ETH_P_IPV6)' "$SRC/nss_ring.c" "IPv6 ethertype guard"
+[ "$(grep -c 'skb->ip_summed = CHECKSUM_UNNECESSARY;' "$SRC/nss_ring.c")" -eq 1 ] || {
+	echo "NSS-CSUM-DIAG MOCK FAILED: expected one guarded ip_summed assignment" >&2
+	exit 1
+}
 reject 'CHECKSUM_UNNECESSARY' "$SRC/nss_csum_diag.h" "diagnostic must not set CHECKSUM_UNNECESSARY"
 reject 'atomic64_|atomic_inc|atomic_add' "$SRC/nss_csum_diag.h" "no atomics in diagnostic"
 reject 'smp_wmb|smp_rmb|dma_wmb|barrier\(' "$SRC/nss_csum_diag.h" "no new barriers in diagnostic"
@@ -266,6 +278,11 @@ diag_line=$(grep -n 'nss_csum_diag_check(csum_diag' "$SRC/nss_ring.c" | cut -d: 
 gro_line=$(grep -n 'napi_gro_receive(napi, skb);' "$SRC/nss_ring.c" | cut -d: -f1)
 [ "$diag_line" -lt "$gro_line" ] || {
 	echo "NSS-CSUM-DIAG MOCK FAILED: diagnostic must precede napi_gro_receive" >&2
+	exit 1
+}
+set_line=$(grep -n 'skb->ip_summed = CHECKSUM_UNNECESSARY;' "$SRC/nss_ring.c" | cut -d: -f1)
+[ "$diag_line" -lt "$set_line" ] && [ "$set_line" -lt "$gro_line" ] || {
+	echo "NSS-CSUM-DIAG MOCK FAILED: CHECKSUM_UNNECESSARY must follow diagnostic and precede napi_gro_receive" >&2
 	exit 1
 }
 flush_line=$(grep -n 'nss_csum_diag_flush' "$SRC/nss_ring.c" | cut -d: -f1)
