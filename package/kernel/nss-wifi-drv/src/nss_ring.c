@@ -654,16 +654,13 @@ static int nss_refill(struct nss_core *core, int budget,
 	struct nss_if_mem_map *map = core->if_map;
 	u32 size = NSS_EMPTY_BUFFER_ALLOC;
 	enum nss_refill_stop stop = NSS_REFILL_STOP_OTHER;
-	u32 hlos_index;
 	int filled = 0;
 	int ret;
 
 	guard(spinlock_bh)(&ring->lock);
 
-	hlos_index = ring->hlos_index;
-
 	while (filled < budget) {
-		u32 next = (hlos_index + 1) & (NSS_RING_ENTRIES - 1);
+		u32 next = (ring->hlos_index + 1) & (NSS_RING_ENTRIES - 1);
 		struct h2n_descriptor *desc;
 		struct sk_buff *skb;
 		dma_addr_t dma;
@@ -714,7 +711,7 @@ static int nss_refill(struct nss_core *core, int budget,
 		}
 		NSS_SKB_CB(skb)->slot = ret;
 
-		desc = &ring->desc[hlos_index];
+		desc = &ring->desc[ring->hlos_index];
 		desc->buffer = dma;
 		desc->buffer_len = size;
 		desc->payload_len = 0;
@@ -724,7 +721,7 @@ static int nss_refill(struct nss_core *core, int budget,
 		desc->interface_num = 0;
 		desc->opaque = (uintptr_t)skb;
 
-		hlos_index = next;
+		ring->hlos_index = next;
 		filled++;
 	}
 
@@ -733,9 +730,8 @@ static int nss_refill(struct nss_core *core, int budget,
 
 	if (filled) {
 		dma_wmb();
-		ring->hlos_index = hlos_index;
 		WRITE_ONCE(map->h2n_hlos_index[NSS_H2N_RING_EMPTY_BUF],
-			   hlos_index);
+			   ring->hlos_index);
 		atomic_add(filled, &core->buffers_queued);
 		nss_doorbell(core, NSS_H2N_INTR_EMPTY_BUF);
 	}
