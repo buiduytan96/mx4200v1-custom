@@ -35,6 +35,7 @@ typedef struct { int v; } atomic_t;
 static inline int atomic_read(const atomic_t *a) { return a->v; }
 static inline void atomic_dec(atomic_t *a) { a->v--; }
 static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
+static inline void atomic_sub(int i, atomic_t *a) { a->v -= i; }
 
 #ifndef __aligned
 #define __aligned(x) __attribute__((aligned(x)))
@@ -146,6 +147,8 @@ struct tcphdr {
 	__sum16 check;
 	__be16 urg_ptr;
 };
+
+#include "nss_rx_batch.h"
 
 struct n2h_descriptor {
 	u32 interface_num;
@@ -414,6 +417,7 @@ static unsigned char test_frame_buf[4][NSS_RING_ENTRIES][2048];
 static struct net_device test_netdev[NSS_INTERFACE_MAX];
 
 static int gro_calls, snoop_calls, unmap_calls, free_calls, refill_calls;
+static int queued_at_refill;
 static int wifili_take;
 static int napi_complete_calls, enable_irq_calls;
 static struct nss_core *watched_core;
@@ -537,10 +541,12 @@ static int nss_tx_dir(const struct sk_buff *skb)
 }
 static int nss_refill(struct nss_core *core, int budget, int src)
 {
-	(void)core;
 	(void)budget;
 	(void)src;
 	refill_calls++;
+	if (core)
+		queued_at_refill = atomic_read(&core->buffers_queued);
+	(void)queued_at_refill;
 	return 0;
 }
 static void nss_ext_take(struct nss_core *core,
@@ -586,6 +592,7 @@ static void reset_stubs(void)
 {
 	obs_flush_calls = diag_poll_advance_calls = diag_flush_calls = 0;
 	gro_calls = snoop_calls = unmap_calls = free_calls = refill_calls = 0;
+	queued_at_refill = -1;
 	wifili_take = 0;
 	harness_checksum_calls = harness_oob_calls = harness_gro_order = 0;
 	harness_first_checksum_order = harness_first_gro_order = 0;

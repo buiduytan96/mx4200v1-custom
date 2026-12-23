@@ -91,14 +91,15 @@ src = Path(sys.argv[1]).read_text(encoding="utf-8")
 advance = ("\tif (csum_qid >= 0)\n"
            "\t\tdiag_sample_at = nss_csum_diag_poll_advance(&core->csum_diag,\n"
            "\t\t\t\t\t\t\t   csum_qid);\n")
-guard = "\tif (csum_qid >= 0 && count) {\n"
+guard = "\tif (count) {\n"
 if src.count(advance) != 1:
     raise SystemExit("expected one poll_advance call block")
 if src.count(guard) != 1:
     raise SystemExit("expected one work guard")
 out = src.replace(advance, "", 1)
 out = out.replace(guard, guard +
-    "\t\tdiag_sample_at = nss_csum_diag_poll_advance(&core->csum_diag,\n"
+    "\t\tif (csum_qid >= 0)\n"
+    "\t\t\tdiag_sample_at = nss_csum_diag_poll_advance(&core->csum_diag,\n"
     "\t\t\t\t\t\t\t   csum_qid);\n", 1)
 Path(sys.argv[2]).write_text(out, encoding="utf-8", newline="\n")
 PY
@@ -154,7 +155,8 @@ need 'MX4DBG evt=NSS_CSUM_CHECK result=fail file=n2h_csum_check' "$SRC/nss_core.
 need 'nss_csum_diag_reset(&core->csum_diag);' "$SRC/nss_ring.c" "ring-start diag reset"
 need 'nss_csum_diag_poll_advance(&core->csum_diag' "$SRC/nss_ring.c" "per-poll sampling advance"
 need 'diag_sample_at = nss_csum_diag_poll_advance' "$SRC/nss_ring.c" "advance before work"
-need 'if (csum_qid >= 0 && count) {' "$SRC/nss_ring.c" "batch init guarded by count"
+need 'if (count) {' "$SRC/nss_ring.c" "batch init guarded by count"
+need 'nss_rx_batch_init(&rx_batch);' "$SRC/nss_ring.c" "rx batch init guarded by count"
 need 'if (csum_qid >= 0 && done)' "$SRC/nss_ring.c" "batch flush guarded by done"
 advance_sig='static inline u32 nss_csum_diag_poll_advance(const struct '"
 advance_sig+='nss_csum_diag *diag'"
