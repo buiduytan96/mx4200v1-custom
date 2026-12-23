@@ -50,9 +50,6 @@
 /* The refill guard keeps next != nss_index, so at most entries-1 are usable. */
 #define NSS_RING_USABLE_ENTRIES	(NSS_RING_ENTRIES - 1)
 
-/* Per-poll RX accounting batch; needs the ring geometry above. */
-#include "nss_rx_batch.h"
-
 /* Each ring is allocated with two descriptors of slack that neither side ever
  * addresses. They set the stride between one ring's base and the next.
  */
