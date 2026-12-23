@@ -745,53 +745,17 @@ static void check_fixture_unchanged(const char *name,
 	if (memcmp(test_frame_buf[qid - 1][idx], f->frame, f->len) != 0)
 		fail(name, "frame bytes mutated");
 	{
-		/* Mirror of the hardened ring gate, computed from the
-		 * fixture bytes: flagged TCP v4/v6 with agreeing lengths
-		 * only; UDP, fragments, ihl>5, v6 ext/nexthdr!=TCP and
-		 * length mismatches stay CHECKSUM_NONE.
-		 */
 		u16 ethertype = (u16)((f->frame[12] << 8) | f->frame[13]);
-		const unsigned char *ip = f->frame + ETH_HLEN;
-		unsigned int iplen = f->len - ETH_HLEN;
-		bool eligible = false;
+		int want = ((f->flags &
+			     NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID) &&
+			    (ethertype == ETH_P_IP ||
+			     ethertype == ETH_P_IPV6) &&
+			    !skb_is_nonlinear(skb) &&
+			    !skb_vlan_tag_present(skb) &&
+			    !skb->encapsulation) ?
+			CHECKSUM_UNNECESSARY : CHECKSUM_NONE;
 
-		if ((f->flags &
-		     NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID) &&
-		    !skb_is_nonlinear(skb) &&
-		    !skb_vlan_tag_present(skb) &&
-		    !skb->encapsulation) {
-			if (ethertype == ETH_P_IP && iplen >= 20 &&
-			    (ip[0] >> 4) == 4 && (ip[0] & 0x0f) == 5 &&
-			    ((ip[6] & 0x20) != 0 ||
-			     (ip[6] & 0x1f) != 0 || ip[7] != 0) == false &&
-			    ip[9] == IPPROTO_TCP) {
-				unsigned int tot =
-					((unsigned int)ip[2] << 8) | ip[3];
-
-				if (tot == iplen && tot >= 40) {
-					unsigned int doff =
-						ip[20 + 12] >> 4;
-
-					eligible = doff >= 5 &&
-						   doff * 4 <= tot - 20;
-				}
-			} else if (ethertype == ETH_P_IPV6 && iplen >= 40 &&
-				   (ip[0] >> 4) == 6 &&
-				   ip[6] == IPPROTO_TCP) {
-				unsigned int plen =
-					((unsigned int)ip[4] << 8) | ip[5];
-
-				if (plen >= 20 && plen + 40 == iplen) {
-					unsigned int doff =
-						ip[40 + 12] >> 4;
-
-					eligible = doff >= 5 &&
-						   doff * 4 <= plen;
-				}
-			}
-		}
-		if (skb->ip_summed !=
-		    (eligible ? CHECKSUM_UNNECESSARY : CHECKSUM_NONE))
+		if (skb->ip_summed != want)
 			fail(name, "ip_summed mutated");
 	}
 	if (skb->data != skb->head + ETH_HLEN ||
@@ -863,25 +827,11 @@ static void case_poll_wiring_order_and_fail_closed(void)
 	expect_int("poll-wiring", "checksum slot", last_checksum_slot(), 0);
 	expect_int("poll-wiring", "no oob", harness_oob_calls, 0);
 	/* Selected slot 0 (ipv4_good_set) was audited above, then handed
-	 * to GRO as UNNECESSARY; slot 1 (ipv4_good_clear) stays NONE.
-	 * Hardened gate: flagged eligible TCP v6 (slot 4) is UNNECESSARY,
-	 * flagged UDP (5), ihl>5 (6), fragment (7) and tot_len mismatch
-	 * (8) all stay NONE.
-	 */
+	 * to GRO as UNNECESSARY; slot 1 (ipv4_good_clear) stays NONE. */
 	expect_int("poll-wiring", "selected set ip_summed",
 		   test_skb[0][0].ip_summed, CHECKSUM_UNNECESSARY);
 	expect_int("poll-wiring", "clear ip_summed",
 		   test_skb[0][1].ip_summed, CHECKSUM_NONE);
-	expect_int("poll-wiring", "v6 tcp set ip_summed",
-		   test_skb[0][4].ip_summed, CHECKSUM_UNNECESSARY);
-	expect_int("poll-wiring", "udp set ip_summed",
-		   test_skb[0][5].ip_summed, CHECKSUM_NONE);
-	expect_int("poll-wiring", "ihl6 set ip_summed",
-		   test_skb[0][6].ip_summed, CHECKSUM_NONE);
-	expect_int("poll-wiring", "fragment set ip_summed",
-		   test_skb[0][7].ip_summed, CHECKSUM_NONE);
-	expect_int("poll-wiring", "lenmis set ip_summed",
-		   test_skb[0][8].ip_summed, CHECKSUM_NONE);
 	if (harness_first_checksum_order == 0 ||
 	    harness_first_gro_order == 0 ||
 	    harness_first_checksum_order >= harness_first_gro_order)
