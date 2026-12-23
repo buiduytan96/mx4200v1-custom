@@ -29,6 +29,7 @@ typedef struct { int v; } atomic_t;
 static inline int atomic_read(const atomic_t *a) { return a->v; }
 static inline void atomic_dec(atomic_t *a) { a->v--; }
 static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
+static inline void atomic_sub(int i, atomic_t *a) { a->v -= i; }
 
 #ifndef __aligned
 #define __aligned(x) __attribute__((aligned(x)))
@@ -140,6 +141,8 @@ static inline bool ip_is_fragment(const struct iphdr *iph)
 #define PACKET_HOST 0
 #define PACKET_MULTICAST 3
 
+#include "nss_rx_batch.h"
+
 struct n2h_descriptor {
 	u32 interface_num;
 	u32 buffer;
@@ -245,6 +248,8 @@ static int gro_calls, snoop_calls, unmap_calls, free_calls, refill_calls;
 static int mesh_calls, redir_calls, ext_take_calls, notify_calls;
 static int wifili_take;
 static int mesh_take, redir_take;
+static int lent_claim_ok;
+static int queued_at_refill;
 static u8 mesh_last_type;
 static int napi_complete_calls, enable_irq_calls;
 static struct nss_core *watched_core;
@@ -336,7 +341,7 @@ static bool nss_lent_claim(struct nss_core *core, u32 slot, struct sk_buff *skb)
 {
 	(void)core;
 	(void)slot;
-	return skb != NULL;
+	return lent_claim_ok && skb != NULL;
 }
 static void dev_warn_ratelimited(const void *dev, const char *fmt, ...)
 {
@@ -371,10 +376,14 @@ static int nss_tx_dir(const struct sk_buff *skb)
 }
 static int nss_refill(struct nss_core *core, int budget, int src)
 {
-	(void)core;
 	(void)budget;
 	(void)src;
 	refill_calls++;
+	/* Snapshot the custody counter at refill entry: the poll flush must
+	 * already have applied this poll's decrements, or the real refill
+	 * ceiling check would read a stale buffers_queued. */
+	if (core)
+		queued_at_refill = atomic_read(&core->buffers_queued);
 	return 0;
 }
 static void nss_ext_take(struct nss_core *core,
@@ -424,6 +433,8 @@ static void reset_stubs(void)
 	mesh_calls = redir_calls = ext_take_calls = notify_calls = 0;
 	wifili_take = 0;
 	mesh_take = redir_take = 0;
+	lent_claim_ok = 1;
+	queued_at_refill = -1;
 	mesh_last_type = 0;
 	napi_complete_calls = enable_irq_calls = 0;
 	watched_core = NULL;
@@ -966,6 +977,151 @@ static void case_csum_unnecessary_guards(void)
 	test_eth_proto = 0;
 }
 
+/*
+ * RX accounting equivalence for the per-poll batch in nss_poll_n2h():
+ * rx_type/rx_iface totals and buffers_queued decrements after each poll
+ * must match the old per-descriptor updates on every path, and the
+ * decrements must be visible before the trailing refill (snapshot at
+ * refill entry), including budget-exhausted polls. init_core() seeds
+ * buffers_queued at 10000.
+ */
+static void case_poll_rx_accounting(void)
+{
+	struct nss_core core;
+	struct nss_csum_obs_snapshot snap;
+	int rc;
+	u64 iface_total;
+	unsigned int i;
+
+	/* Mixed poll: data x3, mesh-taken EXT, TX return, STATUS
+	 * fall-through, desync, out-of-range-interface desync.
+	 * Old-code expectations: rx_type[3]=6 (pos 0,1,2,4,6,7),
+	 * rx_type[5]=1 (EXT 13&7), rx_type[6]=1; rx_iface[3]=5
+	 * (0,1,4,5,6), rx_iface[7]=2 (2,3), pos7 iface 300 skipped;
+	 * queued_dec=5 (0,1,2,3,5) -> 9995.
+	 */
+	init_core(&core);
+	put_desc(&core, 1, 0, 0x0003, NSS_N2H_BUFFER_PACKET);
+	put_desc(&core, 1, 1, 0x0003, NSS_N2H_BUFFER_PACKET);
+	put_desc(&core, 1, 2, 0x0003, NSS_N2H_BUFFER_PACKET);
+	core.n2h[1].desc[2].interface_num = 7;
+	put_desc(&core, 1, 3, 0x0002, NSS_N2H_BUFFER_PACKET_EXT);
+	core.n2h[1].desc[3].interface_num = 7;
+	put_desc(&core, 1, 4, 0x0000, NSS_N2H_BUFFER_PACKET);
+	NSS_SKB_CB(&test_skb[0][4])->tx = true;
+	put_desc(&core, 1, 5, 0x0000, NSS_N2H_BUFFER_STATUS);
+	put_desc(&core, 1, 6, 0x0000, NSS_N2H_BUFFER_PACKET);
+	NSS_SKB_CB(&test_skb[0][6])->dma ^= 0x9999;
+	put_desc(&core, 1, 7, 0x0000, NSS_N2H_BUFFER_PACKET);
+	core.n2h[1].desc[7].interface_num = 300;
+	NSS_SKB_CB(&test_skb[0][7])->dma ^= 0x9999;
+	publish_count(&core, 1, 8);
+	mesh_take = 1;
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("rx-acct-mixed", "poll return", rc, 8);
+	expect_int("rx-acct-mixed", "type3", core.rx_type[3], 6);
+	expect_int("rx-acct-mixed", "type5(ext)", core.rx_type[5], 1);
+	expect_int("rx-acct-mixed", "type6", core.rx_type[6], 1);
+	iface_total = 0;
+	for (i = 0; i < NSS_INTERFACE_MAX; i++)
+		iface_total += core.rx_iface[i];
+	expect_int("rx-acct-mixed", "iface total", iface_total, 7);
+	expect_int("rx-acct-mixed", "iface3", core.rx_iface[3], 5);
+	expect_int("rx-acct-mixed", "iface7", core.rx_iface[7], 2);
+	expect_int("rx-acct-mixed", "queued after poll",
+		   atomic_read(&core.buffers_queued), 9995);
+	expect_int("rx-acct-mixed", "queued at refill (flush-before-refill)",
+		   queued_at_refill, 9995);
+	expect_int("rx-acct-mixed", "refill calls", refill_calls, 1);
+	expect_int("rx-acct-mixed", "tx_done", atomic64_read(&core.tx_done), 1);
+	expect_int("rx-acct-mixed", "rx_desync",
+		   atomic64_read(&core.rx_desync), 2);
+	expect_int("rx-acct-mixed", "tx_dup", core.tx_dup, 0);
+	expect_int("rx-acct-mixed", "gro", gro_calls, 3);
+	expect_int("rx-acct-mixed", "mesh", mesh_calls, 1);
+	expect_int("rx-acct-mixed", "free(tx+fallthrough)", free_calls, 2);
+	expect_int("rx-acct-mixed", "unmap", unmap_calls, 5);
+
+	/* Redirect still decrements: dec precedes the redir dispatch. */
+	init_core(&core);
+	put_desc(&core, 1, 0, 0x0001, NSS_N2H_BUFFER_PACKET);
+	publish_count(&core, 1, 1);
+	redir_take = 1;
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("rx-acct-redir", "poll return", rc, 1);
+	expect_int("rx-acct-redir", "queued", atomic_read(&core.buffers_queued),
+		   9999);
+	expect_int("rx-acct-redir", "queued at refill", queued_at_refill, 9999);
+	expect_int("rx-acct-redir", "type3", core.rx_type[3], 1);
+	expect_int("rx-acct-redir", "iface3", core.rx_iface[3], 1);
+	expect_int("rx-acct-redir", "gro", gro_calls, 0);
+
+	/* Claim failure: type/iface counted (top of loop), no decrement. */
+	init_core(&core);
+	put_desc(&core, 1, 0, 0x0000, NSS_N2H_BUFFER_PACKET);
+	publish_count(&core, 1, 1);
+	lent_claim_ok = 0;
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("rx-acct-claimfail", "poll return", rc, 1);
+	expect_int("rx-acct-claimfail", "queued unchanged",
+		   atomic_read(&core.buffers_queued), 10000);
+	expect_int("rx-acct-claimfail", "queued at refill", queued_at_refill,
+		   10000);
+	expect_int("rx-acct-claimfail", "type3", core.rx_type[3], 1);
+	expect_int("rx-acct-claimfail", "iface3", core.rx_iface[3], 1);
+	expect_int("rx-acct-claimfail", "rx_desync",
+		   atomic64_read(&core.rx_desync), 1);
+
+	/* Budget-exhausted poll flushes before its refill too, and totals
+	 * accumulate identically across polls.
+	 */
+	init_core(&core);
+	for (i = 0; i < 4; i++)
+		put_desc(&core, 1, i, 0x0003, NSS_N2H_BUFFER_PACKET);
+	publish_count(&core, 1, 4);
+	rc = poll_data(&core, 0, 2, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("rx-acct-budget", "first return", rc, 2);
+	expect_int("rx-acct-budget", "queued after first",
+		   atomic_read(&core.buffers_queued), 9998);
+	expect_int("rx-acct-budget", "queued at first refill",
+		   queued_at_refill, 9998);
+	expect_int("rx-acct-budget", "iface3 after first", core.rx_iface[3], 2);
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("rx-acct-budget", "second return", rc, 2);
+	expect_int("rx-acct-budget", "queued after second",
+		   atomic_read(&core.buffers_queued), 9996);
+	expect_int("rx-acct-budget", "type3 total", core.rx_type[3], 4);
+	expect_int("rx-acct-budget", "iface3 total", core.rx_iface[3], 4);
+
+	/* Empty-buffer queue: csum excluded, RX accounting still applies. */
+	init_core(&core);
+	core.n2h[0].desc = test_desc[0];
+	put_desc(&core, 1, 0, 0x0002, NSS_N2H_BUFFER_PACKET);
+	core.n2h[0].desc[0] = core.n2h[1].desc[0];
+	core.n2h[0].hlos_index = 0;
+	core.if_map->n2h_nss_index[0] = 1;
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_EMPTY_BUFFER_QUEUE);
+	expect_int("rx-acct-emptyq", "poll return", rc, 1);
+	expect_int("rx-acct-emptyq", "queued",
+		   atomic_read(&core.buffers_queued), 9999);
+	expect_int("rx-acct-emptyq", "queued at refill", queued_at_refill, 9999);
+	expect_int("rx-acct-emptyq", "type3", core.rx_type[3], 1);
+	expect_int("rx-acct-emptyq", "iface3", core.rx_iface[3], 1);
+	read_obs(&core, &snap);
+	expect_int("rx-acct-emptyq", "csum still excluded", snap.total, 0);
+
+	/* Zero-descriptor poll: nothing flushed, refill sees seed value. */
+	init_core(&core);
+	publish_count(&core, 1, 0);
+	rc = poll_data(&core, 0, 64, NSS_CAUSE_DATA_QUEUE_0);
+	expect_int("rx-acct-zero", "poll return", rc, 0);
+	expect_int("rx-acct-zero", "queued", atomic_read(&core.buffers_queued),
+		   10000);
+	expect_int("rx-acct-zero", "queued at refill", queued_at_refill, 10000);
+	expect_int("rx-acct-zero", "type3", core.rx_type[3], 0);
+	expect_int("rx-acct-zero", "iface3", core.rx_iface[3], 0);
+}
+
 int main(void)
 {
 	case_direct_data_recv();
@@ -974,12 +1130,13 @@ int main(void)
 	case_poll_batch_non_data_unknown();
 	case_poll_budget_and_wifili();
 	case_poll_mesh_gate();
+	case_poll_rx_accounting();
 
 	if (failures) {
 		fprintf(stderr, "NSS-CSUM-OBS HARNESS FAILED: %d failure(s)\n",
 			failures);
 		return 1;
 	}
-	printf("NSS-CSUM-OBS HARNESS OK: real nss_data_recv/nss_poll_n2h, flags 0/1/2/3 + unknown, non-data/empty queue excluded, wifili no-GRO excluded, all 4 queues wired, budget batches, flush seen before napi_complete and enable_irq, exhausted budget flushed without rearm, guarded CHECKSUM_UNNECESSARY on L4-valid IP only, reset\n");
+	printf("NSS-CSUM-OBS HARNESS OK: real nss_data_recv/nss_poll_n2h, flags 0/1/2/3 + unknown, non-data/empty queue excluded, wifili no-GRO excluded, all 4 queues wired, budget batches, flush seen before napi_complete and enable_irq, exhausted budget flushed without rearm, guarded CHECKSUM_UNNECESSARY on L4-valid IP only, ip_summed preserved, reset, rx accounting equivalence (data/mesh/redir/tx/desync/claim-fail/empty-q/zero, flush-before-refill)\n");
 	return 0;
 }

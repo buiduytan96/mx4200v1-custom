@@ -861,6 +861,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	struct nss_if_mem_map *map;
 	struct nss_csum_obs_batch csum_obs;
 	struct nss_csum_diag_batch csum_diag;
+	struct nss_rx_batch rx_batch;
 	u32 nss_index, count, hlos_index;
 	u32 diag_sample_at = NSS_CSUM_DIAG_NEVER_SAMPLE;
 	int done = 0;
@@ -886,10 +887,13 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 	count = (nss_index - hlos_index) & (NSS_RING_ENTRIES - 1);
 	count = min_t(u32, count, budget);
 	dma_rmb();
-	if (csum_qid >= 0 && count) {
-		csum_obs = (struct nss_csum_obs_batch){ 0 };
-		csum_diag = (struct nss_csum_diag_batch){ 0 };
-		csum_diag.sample_at = diag_sample_at;
+	if (count) {
+		nss_rx_batch_init(&rx_batch);
+		if (csum_qid >= 0) {
+			csum_obs = (struct nss_csum_obs_batch){ 0 };
+			csum_diag = (struct nss_csum_diag_batch){ 0 };
+			csum_diag.sample_at = diag_sample_at;
+		}
 	}
 
 	while (done < count) {
@@ -901,8 +905,9 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 		 * else, and is the host's own: it is answered rather than
 		 * freed, and it was never one of the donated buffers.
 		 */
-		core->rx_type[desc->buffer_type & 7]++;
-		if (interface_num < NSS_INTERFACE_MAX)
+		rx_batch.rx_type[desc->buffer_type & 7]++;
+		if (interface_num < NSS_INTERFACE_MAX &&
+		    !nss_rx_batch_note_iface(&rx_batch, interface_num))
 			core->rx_iface[interface_num]++;
 
 		/* A returned descriptor is only safe to act on when the cookie
@@ -963,7 +968,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 					atomic64_inc(&core->rx_desync);
 					goto next;
 				}
-				atomic_dec(&core->buffers_queued);
+				rx_batch.queued_dec++;
 				if (nss_redir_recv(core, desc, skb) ||
 				    (desc->buffer_type == NSS_N2H_BUFFER_PACKET_EXT &&
 				     nss_mesh_recv(core, napi, desc, skb)) ||
@@ -988,6 +993,15 @@ next:
 		nss_csum_obs_flush(&core->csum_obs, csum_qid, &csum_obs);
 		nss_csum_diag_flush(&core->csum_diag, csum_qid, &csum_diag);
 	}
+
+	/* Apply this poll's RX accounting before the refill below, so its
+	 * ceiling check reads the exact buffers_queued. rx_type/rx_iface
+	 * have no functional reader (debugfs census only); their totals
+	 * after the poll are unchanged, only their visibility moves here.
+	 */
+	if (done)
+		nss_rx_batch_flush(&rx_batch, core->rx_type, core->rx_iface,
+				   &core->buffers_queued);
 
 	if (done) {
 		ring->hlos_index = hlos_index;
