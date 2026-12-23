@@ -77,11 +77,6 @@ static inline void nss_csum_diag_check(struct nss_csum_diag_batch *b,
 #define CHECKSUM_NONE 0
 #define CHECKSUM_UNNECESSARY 1
 #define CHECKSUM_COMPLETE 2
-#define ETH_P_IP 0x0800
-#define ETH_P_IPV6 0x86dd
-#define VLAN_TAG_PRESENT 0x1000
-static inline u16 htons(u16 x) { return __builtin_bswap16(x); }
-static inline u16 ntohs(u16 x) { return __builtin_bswap16(x); }
 #define PACKET_HOST 0
 #define PACKET_MULTICAST 3
 
@@ -115,18 +110,7 @@ struct sk_buff {
 	int ip_summed;
 	unsigned int pkt_type;
 	u16 protocol;
-	unsigned int data_len;
-	bool encapsulation;
-	u16 vlan_tci;
 };
-static inline bool skb_is_nonlinear(const struct sk_buff *skb)
-{
-	return skb->data_len != 0;
-}
-static inline bool skb_vlan_tag_present(const struct sk_buff *skb)
-{
-	return (skb->vlan_tci & VLAN_TAG_PRESENT) != 0;
-}
 #define NSS_SKB_CB(skb) ((struct nss_skb_cb *)(skb)->cb)
 #define skb_end_pointer(skb) ((skb)->head + sizeof((skb)->head))
 static inline unsigned char *skb_put(struct sk_buff *skb, unsigned int len)
@@ -223,13 +207,11 @@ static void nss_wifili_me_snoop(u32 ifnum, struct sk_buff *skb)
 	(void)skb;
 	snoop_calls++;
 }
-static u16 test_eth_proto = 0; /* htons(ETH_P_IP) when set by a case */
-static int gro_last_ip_summed;
 static dma_addr_t eth_type_trans(struct sk_buff *skb, struct net_device *dev)
 {
 	(void)dev;
 	skb->pkt_type = PACKET_HOST;
-	return test_eth_proto ? test_eth_proto : htons(ETH_P_IP);
+	return 0x0800;
 }
 static void dev_sw_netstats_rx_add(struct net_device *dev, u32 len)
 {
@@ -240,11 +222,11 @@ static int napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
 {
 	(void)napi;
 	gro_calls++;
-	gro_last_ip_summed = skb->ip_summed;
 	if (skb->ip_summed != CHECKSUM_NONE &&
-	    skb->ip_summed != CHECKSUM_COMPLETE &&
-	    skb->ip_summed != CHECKSUM_UNNECESSARY)
+	    skb->ip_summed != CHECKSUM_COMPLETE)
 		fail("gro", "unexpected ip_summed mutation");
+	if (skb->ip_summed == CHECKSUM_UNNECESSARY)
+		fail("gro", "observer must not set CHECKSUM_UNNECESSARY");
 	return 0;
 }
 static void dma_unmap_single(void *dev, dma_addr_t dma, size_t len, int dir)
@@ -358,8 +340,6 @@ static void reset_stubs(void)
 	mesh_last_type = 0;
 	napi_complete_calls = enable_irq_calls = 0;
 	watched_core = NULL;
-	test_eth_proto = 0;
-	gro_last_ip_summed = CHECKSUM_NONE;
 	memset(&snap_at_complete, 0, sizeof(snap_at_complete));
 	memset(&snap_at_enable, 0, sizeof(snap_at_enable));
 }
@@ -528,14 +508,10 @@ static void case_direct_data_recv(void)
 				fail("valid", "valid descriptor rejected");
 			expect_int("valid", "gro increment",
 				   gro_calls - before, 1);
-			expect_int("valid", "ip_summed guarded",
+			expect_int("valid", "ip_summed preserved",
 				   skb.ip_summed,
 				   c == 6 ? CHECKSUM_COMPLETE :
-				   (flags[c] & 0x0002) ?
-					    CHECKSUM_UNNECESSARY :
 					    CHECKSUM_NONE);
-			expect_int("valid", "gro saw ip_summed",
-				   gro_last_ip_summed, skb.ip_summed);
 			want[cls[c]]++;
 		}
 		for (c = 0; c < NSS_CSUM_OBS_CLASSES; c++)
@@ -778,62 +754,9 @@ static void case_poll_mesh_gate(void)
 	expect_int("mesh-gate", "redir free calls", free_calls, 0);
 }
 
-static void case_csum_unnecessary_guards(void)
-{
-	struct nss_core core;
-	struct n2h_descriptor desc;
-	struct sk_buff skb;
-
-	init_core(&core);
-	memset(&desc, 0, sizeof(desc));
-	desc.interface_num = 3;
-	desc.buffer = 0x1000;
-	desc.buffer_len = NSS_EMPTY_BUFFER_ALLOC;
-	desc.payload_len = 64;
-	desc.payload_offs = 0;
-	desc.buffer_type = NSS_N2H_BUFFER_PACKET;
-	desc.opaque = (uintptr_t)&skb;
-	NSS_SKB_CB(&skb)->dma = desc.buffer;
-
-#define GUARD_CASE(name, flags_, proto_, summed_, nonlinear_, vlan_, encap_, want_) do { \
-		memset(&skb, 0, sizeof(skb)); \
-		desc.bit_flags = (flags_); \
-		test_eth_proto = (proto_); \
-		skb.ip_summed = (summed_); \
-		skb.data_len = (nonlinear_) ? 1 : 0; \
-		skb.vlan_tci = (vlan_) ? VLAN_TAG_PRESENT : 0; \
-		skb.encapsulation = (encap_); \
-		gro_last_ip_summed = -1; \
-		if (!nss_data_recv(&core, NULL, &desc, &skb, NULL, NULL, 0)) \
-			fail(name, "packet rejected"); \
-		expect_int(name, "ip_summed", skb.ip_summed, (want_)); \
-		expect_int(name, "gro ip_summed", gro_last_ip_summed, (want_)); \
-	} while (0)
-
-	GUARD_CASE("csum-set-ip", 0x0002, htons(ETH_P_IP),
-		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_UNNECESSARY);
-	GUARD_CASE("csum-set-ipv6", 0x0003, htons(ETH_P_IPV6),
-		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_UNNECESSARY);
-	GUARD_CASE("csum-clear-ip", 0x0001, htons(ETH_P_IP),
-		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
-	GUARD_CASE("csum-set-nonip", 0x0002, htons(0x0806),
-		   CHECKSUM_NONE, 0, 0, 0, CHECKSUM_NONE);
-	GUARD_CASE("csum-set-complete", 0x0002, htons(ETH_P_IP),
-		   CHECKSUM_COMPLETE, 0, 0, 0, CHECKSUM_COMPLETE);
-	GUARD_CASE("csum-set-nonlinear", 0x0002, htons(ETH_P_IP),
-		   CHECKSUM_NONE, 1, 0, 0, CHECKSUM_NONE);
-	GUARD_CASE("csum-set-vlan", 0x0002, htons(ETH_P_IP),
-		   CHECKSUM_NONE, 0, 1, 0, CHECKSUM_NONE);
-	GUARD_CASE("csum-set-encap", 0x0002, htons(ETH_P_IP),
-		   CHECKSUM_NONE, 0, 0, 1, CHECKSUM_NONE);
-#undef GUARD_CASE
-	test_eth_proto = 0;
-}
-
 int main(void)
 {
 	case_direct_data_recv();
-	case_csum_unnecessary_guards();
 	case_poll_queue_wiring();
 	case_poll_batch_non_data_unknown();
 	case_poll_budget_and_wifili();
@@ -844,6 +767,6 @@ int main(void)
 			failures);
 		return 1;
 	}
-	printf("NSS-CSUM-OBS HARNESS OK: real nss_data_recv/nss_poll_n2h, flags 0/1/2/3 + unknown, non-data/empty queue excluded, wifili no-GRO excluded, all 4 queues wired, budget batches, flush seen before napi_complete and enable_irq, exhausted budget flushed without rearm, guarded CHECKSUM_UNNECESSARY on L4-valid IP only, reset\n");
+	printf("NSS-CSUM-OBS HARNESS OK: real nss_data_recv/nss_poll_n2h, flags 0/1/2/3 + unknown, non-data/empty queue excluded, wifili no-GRO excluded, all 4 queues wired, budget batches, flush seen before napi_complete and enable_irq, exhausted budget flushed without rearm, ip_summed preserved, reset\n");
 	return 0;
 }

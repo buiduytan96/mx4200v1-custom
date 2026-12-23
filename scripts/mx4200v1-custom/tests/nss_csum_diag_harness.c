@@ -479,9 +479,10 @@ static int napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
 	if (harness_first_gro_order == 0)
 		harness_first_gro_order = ++harness_gro_order;
 	if (skb->ip_summed != CHECKSUM_NONE &&
-	    skb->ip_summed != CHECKSUM_COMPLETE &&
-	    skb->ip_summed != CHECKSUM_UNNECESSARY)
+	    skb->ip_summed != CHECKSUM_COMPLETE)
 		fail("gro", "unexpected ip_summed mutation");
+	if (skb->ip_summed == CHECKSUM_UNNECESSARY)
+		fail("gro", "observer must not set CHECKSUM_UNNECESSARY");
 	return 0;
 }
 static void dma_unmap_single(void *dev, dma_addr_t dma, size_t len, int dir)
@@ -744,20 +745,8 @@ static void check_fixture_unchanged(const char *name,
 	(void)core;
 	if (memcmp(test_frame_buf[qid - 1][idx], f->frame, f->len) != 0)
 		fail(name, "frame bytes mutated");
-	{
-		u16 ethertype = (u16)((f->frame[12] << 8) | f->frame[13]);
-		int want = ((f->flags &
-			     NSS_N2H_FLAG_IP_TRANSPORT_CHECKSUM_VALID) &&
-			    (ethertype == ETH_P_IP ||
-			     ethertype == ETH_P_IPV6) &&
-			    !skb_is_nonlinear(skb) &&
-			    !skb_vlan_tag_present(skb) &&
-			    !skb->encapsulation) ?
-			CHECKSUM_UNNECESSARY : CHECKSUM_NONE;
-
-		if (skb->ip_summed != want)
-			fail(name, "ip_summed mutated");
-	}
+	if (skb->ip_summed != CHECKSUM_NONE)
+		fail(name, "ip_summed mutated");
 	if (skb->data != skb->head + ETH_HLEN ||
 	    skb->len != f->len - ETH_HLEN)
 		fail(name, "skb data/len did not follow eth_type_trans");
@@ -826,12 +815,6 @@ static void case_poll_wiring_order_and_fail_closed(void)
 	expect_int("poll-wiring", "one checksum", harness_checksum_calls, 1);
 	expect_int("poll-wiring", "checksum slot", last_checksum_slot(), 0);
 	expect_int("poll-wiring", "no oob", harness_oob_calls, 0);
-	/* Selected slot 0 (ipv4_good_set) was audited above, then handed
-	 * to GRO as UNNECESSARY; slot 1 (ipv4_good_clear) stays NONE. */
-	expect_int("poll-wiring", "selected set ip_summed",
-		   test_skb[0][0].ip_summed, CHECKSUM_UNNECESSARY);
-	expect_int("poll-wiring", "clear ip_summed",
-		   test_skb[0][1].ip_summed, CHECKSUM_NONE);
 	if (harness_first_checksum_order == 0 ||
 	    harness_first_gro_order == 0 ||
 	    harness_first_checksum_order >= harness_first_gro_order)
